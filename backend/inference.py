@@ -1,153 +1,87 @@
-import torch
-import torch.nn.functional as F
-from torchvision import transforms
-from PIL import Image
+"""Trusted model lifecycle. Importing this module performs no model or file IO."""
+
+import hashlib
+import os
+from pathlib import Path
 import numpy as np
-from model import ResNet50_UNet_Attention
+from PIL import Image
+from .images import validate_labels
+from .preprocessing import prepare, restore
 
 
-# Configuration - MATCH TRAINING EXACTLY
-MODEL_PATH = "best_model.pth"
-NUM_CLASSES = 5
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+class Predictor:
+    def __init__(self, model, device, policy, rotations, identity):
+        self.model, self.device, self.policy, self.rotations, self.identity = (
+            model,
+            device,
+            policy,
+            rotations,
+            identity,
+        )
 
-# ========================================
-# CRITICAL FIX 1: Use 512x512 (same as training!)
-# ========================================
-TARGET_SIZE = 512  # Changed from 256 to 512
+    @classmethod
+    def load(cls, path, expected_sha, device="cpu", policy="stretch", rotations=4):
+        import torch
+        from .model import ResNet50_UNet_Attention
 
-# Image preprocessing (EXACT same as training)
-transform = transforms.Compose([
-    transforms.Resize((TARGET_SIZE, TARGET_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225]
-    ),
-])
+        if rotations not in (1, 4) or policy not in ("stretch", "fit"):
+            raise ValueError("Invalid model configuration")
+        with Path(path).open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual != expected_sha.lower():
+                raise ValueError("Checkpoint hash mismatch")
+            stream.seek(0)
+            state = torch.load(stream, map_location="cpu", weights_only=True)
+        model = ResNet50_UNet_Attention(num_classes=5, weights=None)
+        model.load_state_dict(state.get("model_state_dict", state), strict=True)
+        model.to(device).eval()
+        obj = cls(
+            model, device, policy, rotations, f"{actual}:{policy}:{rotations}:{device}"
+        )
+        obj.predict(Image.new("RGB", (32, 48), "white"))
+        return obj
 
+    @classmethod
+    def env(cls):
+        return cls.load(
+            os.environ["FP_CHECKPOINT"],
+            os.environ["FP_CHECKPOINT_SHA256"],
+            os.getenv("FP_DEVICE", "cpu"),
+            os.getenv("FP_PREPROCESS", "stretch"),
+            int(os.getenv("FP_TTA", "4")),
+        )
 
-# Load model once
-model = None
+    def predict(self, image):
+        import torch
+        from torchvision.transforms.functional import normalize, to_tensor
 
-
-def load_model():
-    """Load trained segmentation model from checkpoint"""
-    global model
-    if model is None:
-        print("Loading segmentation model...")
-        
-        # Create model (same architecture as training)
-        model = ResNet50_UNet_Attention(num_classes=NUM_CLASSES).to(DEVICE)
-        
-        # Load checkpoint
-        checkpoint = torch.load(MODEL_PATH, map_location=DEVICE)
-        
-        # Load ONLY the model_state_dict
-        model.load_state_dict(checkpoint["model_state_dict"])
-        
-        model.eval()
-        print(f"Model loaded successfully! Using {TARGET_SIZE}x{TARGET_SIZE} resolution")
-    
-    return model
-
-
-# ========================================
-# CRITICAL FIX 2: Add Test-Time Augmentation (TTA)
-# This handles rotation invariance for windows!
-# ========================================
-def predict_with_tta(image_tensor, model, device):
-    """
-    Test-Time Augmentation: Predict on multiple rotations and average results.
-    This is CRITICAL for detecting windows at any angle!
-    
-    Args:
-        image_tensor: Preprocessed image tensor [C, H, W]
-        model: Trained segmentation model
-        device: torch device
-    
-    Returns:
-        prediction: Segmented mask [H, W] with class labels
-    """
-    predictions = []
-    
-    # Test on original + 3 rotations (0°, 90°, 180°, 270°)
-    angles = [0, 90, 180, 270]
-    
-    with torch.no_grad():
-        for angle in angles:
-            # Rotate image
-            img_rotated = transforms.functional.rotate(image_tensor, angle)
-            img_batch = img_rotated.unsqueeze(0).to(device)
-            
-            # Predict
-            output = model(img_batch)
-            output = F.interpolate(
-                output, 
-                size=(TARGET_SIZE, TARGET_SIZE), 
-                mode='bilinear', 
-                align_corners=False
-            )
-            output_soft = torch.softmax(output, dim=1)
-            
-            # Rotate prediction BACK to original orientation
-            output_soft = output_soft.squeeze(0)  # Remove batch dim [C, H, W]
-            
-            # Rotate each class channel back
-            rotated_back = []
-            for c in range(output_soft.shape[0]):
-                channel = output_soft[c].unsqueeze(0).unsqueeze(0)  # [1, 1, H, W]
-                channel_rotated = transforms.functional.rotate(channel, -angle, fill=0)
-                rotated_back.append(channel_rotated.squeeze(0).squeeze(0))
-            
-            output_soft_back = torch.stack(rotated_back, dim=0)  # [C, H, W]
-            predictions.append(output_soft_back)
-    
-    # Average all predictions (ensemble)
-    final_pred_soft = torch.stack(predictions).mean(dim=0)  # [C, H, W]
-    final_pred = torch.argmax(final_pred_soft, dim=0)  # [H, W]
-    
-    return final_pred.cpu().numpy()
+        canvas, transform = prepare(image, self.policy)
+        x = (
+            normalize(to_tensor(canvas), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+            .unsqueeze(0)
+            .to(self.device)
+        )
+        total = None
+        with torch.inference_mode():
+            for k in range(self.rotations):
+                logits = self.model(torch.rot90(x, k, (-2, -1)))
+                if (
+                    logits.ndim != 4
+                    or logits.shape[:2] != (1, 5)
+                    or not torch.isfinite(logits).all()
+                ):
+                    raise ValueError("Invalid model output")
+                logits = torch.nn.functional.interpolate(
+                    logits, (512, 512), mode="bilinear", align_corners=False
+                )
+                probs = torch.rot90(logits.softmax(1), -k, (-2, -1))
+                total = probs if total is None else total.add_(probs)
+            mask = total.argmax(1)[0].to(torch.uint8).cpu().numpy()
+        return validate_labels(np.array(restore(Image.fromarray(mask), transform)))
 
 
-def run_segmentation(input_image_path, output_mask_path):
-    """
-    Run segmentation inference on an input image with TTA for better accuracy.
-    """
-    try:
-        model = load_model()
-        
-        # Load and preprocess image
-        image = Image.open(input_image_path).convert("RGB")
-        
-        # Apply same preprocessing as training
-        image_tensor = transform(image)
-        
-        # ========================================
-        # CRITICAL: Use TTA for rotation-invariant predictions
-        # ========================================
-        print("Running inference with Test-Time Augmentation (4 rotations)...")
-        pred_mask = predict_with_tta(image_tensor, model, DEVICE)
-        
-        # Keep only allowed classes
-        allowed = {0, 1, 2, 3, 4}
-        pred_mask = np.where(np.isin(pred_mask, list(allowed)), pred_mask, 0)
-        
-        # Save mask at FULL resolution (512x512 or original size)
-        mask_image = Image.fromarray(pred_mask.astype(np.uint8))
-        mask_image.save(output_mask_path)
-        
-        print(f"Segmentation mask saved: {output_mask_path}")
-        print(f"   Resolution: {pred_mask.shape}")
-        print(f"   Classes detected: {np.unique(pred_mask)}")
-        return True
-    
-    except Exception as e:
-        print(f"❌ Segmentation error: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return False
-
-
-# Load model immediately when module imports
-load_model()
+def run_segmentation(input_image_path, output_mask_path, predictor=None):
+    with Image.open(input_image_path) as image:
+        labels = (predictor or Predictor.env()).predict(image)
+    Image.fromarray(labels).save(output_mask_path, format="PNG")
+    return True

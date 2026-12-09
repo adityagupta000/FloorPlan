@@ -1,5 +1,6 @@
-﻿# Python
+# Python
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 *.so
@@ -8,17 +9,16 @@ env/
 venv/
 ENV/
 *.egg-info/
+*.tsbuildinfo
 
-# Large Model Files
+# Model weights and private training data
 *.pth
 *.pkl
 *.h5
 *.weights
 *.ckpt
 best_model.pth
-pdf.py
-
-# Training Data
+models/
 training/ImagesReal/*
 !training/ImagesReal/.gitkeep
 training/masksReal/*
@@ -26,6 +26,7 @@ training/masksReal/*
 training/evaluation_results/
 training/results/
 outputs/
+var/
 
 # Node.js / Frontend
 node_modules/
@@ -41,7 +42,7 @@ yarn-debug.log*
 pnpm-debug.log*
 *.log
 
-# Environment Variables
+# Environment variables
 .env
 .env.local
 .env.*.local
@@ -60,6 +61,9 @@ frontend/public/uploads/
 # PDFs
 *.pdf
 
-# Lock files
-pnpm-lock.yaml
-package-lock.json
+# Candidate-specific local artifacts
+torchinductor_*/
+Code_Export.txt
+pdf.py
+
+# Keep frontend/package-lock.json tracked for reproducible npm ci installs.

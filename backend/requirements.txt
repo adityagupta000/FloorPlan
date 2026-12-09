@@ -1,9 +1,15 @@
-flask==3.0.0
-flask-cors==4.0.0
-torch==2.1.0
-torchvision==0.16.0
-opencv-python==4.8.1.78
-numpy==1.24.3
-Pillow==10.1.0
-shapely==2.0.2
-trimesh==4.0.5
+Flask==3.1.2
+waitress==3.0.2
+numpy==2.2.6
+Pillow==12.2.0
+shapely==2.1.2
+trimesh==4.11.1
+mapbox-earcut==2.0.0
+scipy==1.15.3
+# Resolved Flask runtime dependencies, verified on Linux / Python 3.12
+blinker==1.9.0
+click==8.5.1
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+Werkzeug==3.1.9

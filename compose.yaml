@@ -1,0 +1,30 @@
+services:
+  api:
+    build: {context: ., dockerfile: backend/Dockerfile, target: api}
+    restart: unless-stopped
+    volumes: ["jobs:/data"]
+    environment:
+      FP_TTL: ${FP_TTL:-86400}
+      FP_DEADLINE: ${FP_DEADLINE:-300}
+  worker:
+    build: {context: ., dockerfile: backend/Dockerfile, target: worker}
+    restart: unless-stopped
+    init: true
+    volumes:
+      - jobs:/data
+      - ${FP_CHECKPOINT:?Set absolute host checkpoint path}:/models/checkpoint.pth:ro
+    environment:
+      FP_CHECKPOINT: /models/checkpoint.pth
+      FP_CHECKPOINT_SHA256: ${FP_CHECKPOINT_SHA256:?Set approved SHA256}
+      FP_PREPROCESS: ${FP_PREPROCESS:-stretch}
+      FP_TTA: ${FP_TTA:-4}
+      FP_TTL: ${FP_TTL:-86400}
+      FP_DEADLINE: ${FP_DEADLINE:-300}
+      OMP_NUM_THREADS: ${FP_CPU_THREADS:-2}
+  web:
+    build: {context: ., dockerfile: frontend/Dockerfile}
+    restart: unless-stopped
+    depends_on: [api]
+    ports: ["127.0.0.1:3000:3000"]
+volumes:
+  jobs:

@@ -1,3 +1,11 @@
+from pathlib import Path
+import argparse
+import random
+from backend.model import ResNet50_UNet_Attention
+from backend.images import read_mask
+from backend.preprocessing import prepare
+from training.metrics import counts, report
+from training.confusion import sha
 import os
 import torch
 import torch.nn as nn
@@ -10,45 +18,6 @@ import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import json
 import time
-
-
-# ============ METRICS ============
-def calculate_dice(pred, target, num_classes):
-    """Calculates mean Dice Coefficient (excluding background)"""
-    smooth = 1e-6
-    dice_per_class = []
-
-    for class_id in range(1, num_classes):
-        pred_mask = (pred == class_id).float()
-        target_mask = (target == class_id).float()
-
-        intersection = (pred_mask * target_mask).sum()
-        union = pred_mask.sum() + target_mask.sum()
-        dice = (2.0 * intersection + smooth) / (union + smooth)
-        dice_per_class.append(dice)
-
-    return (
-        torch.mean(torch.stack(dice_per_class)) if dice_per_class else torch.tensor(0.0)
-    )
-
-
-def calculate_iou(pred, target, num_classes):
-    """Calculates mean IoU (excluding background)"""
-    smooth = 1e-6
-    iou_per_class = []
-
-    for class_id in range(1, num_classes):
-        pred_mask = (pred == class_id).float()
-        target_mask = (target == class_id).float()
-
-        intersection = (pred_mask * target_mask).sum()
-        union = pred_mask.sum() + target_mask.sum() - intersection
-        iou = (intersection + smooth) / (union + smooth)
-        iou_per_class.append(iou)
-
-    return (
-        torch.mean(torch.stack(iou_per_class)) if iou_per_class else torch.tensor(0.0)
-    )
 
 
 # ============ FOCAL LOSS (Better for extreme imbalance) ============
@@ -117,15 +86,17 @@ def boundary_loss(pred, target, num_classes):
 def small_object_loss(pred, target, class_id, num_classes):
     """Extra penalty for missing small objects like windows"""
     pred_soft = torch.softmax(pred, dim=1)
-    target_onehot = F.one_hot(target, num_classes=num_classes).permute(0, 3, 1, 2).float()
-    
+    target_onehot = (
+        F.one_hot(target, num_classes=num_classes).permute(0, 3, 1, 2).float()
+    )
+
     # Focus on specific class (windows = class 3)
     pred_class = pred_soft[:, class_id, :, :]
     target_class = target_onehot[:, class_id, :, :]
-    
+
     # Binary cross-entropy for this specific class
-    bce_loss = F.binary_cross_entropy(pred_class, target_class, reduction='mean')
-    
+    bce_loss = F.binary_cross_entropy(pred_class, target_class, reduction="mean")
+
     return bce_loss
 
 
@@ -153,53 +124,57 @@ class SegmentationDataset(Dataset):
         mask_path = os.path.join(self.mask_root, relative_path)
         mask_path = os.path.splitext(mask_path)[0] + "_mask.png"
 
-        image = Image.open(img_path).convert("RGB")
-        mask = Image.open(mask_path).convert("L")
+        with Image.open(img_path) as source:
+            image, _ = prepare(source, "stretch")
+        mask = Image.fromarray(read_mask(mask_path)).resize(
+            (512, 512), Image.Resampling.NEAREST
+        )
 
         # SYNCHRONIZED TRANSFORMS (apply same transform to both)
         if self.augment:
             # Resize both together
-            image = image.resize((512, 512), resample=Image.BILINEAR)
-            mask = mask.resize((512, 512), resample=Image.NEAREST)
-            
+
             # Random horizontal flip (same for both)
             if np.random.rand() > 0.5:
                 image = transforms.functional.hflip(image)
                 mask = transforms.functional.hflip(mask)
-            
+
             # Random vertical flip (same for both)
             if np.random.rand() > 0.5:
                 image = transforms.functional.vflip(image)
                 mask = transforms.functional.vflip(mask)
-            
+
             # AGGRESSIVE rotation - ANY angle from 0-360° for rotation invariance
             angle = np.random.uniform(0, 360)
-            image = transforms.functional.rotate(image, angle, fill=255)  # Fill white
-            mask = transforms.functional.rotate(mask, angle, fill=0)  # Fill black (background)
-            
-            # Color jitter (only for image)
-            image = transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2)(image)
-        else:
-            # Validation - just resize
-            image = image.resize((512, 512), resample=Image.BILINEAR)
-            mask = mask.resize((512, 512), resample=Image.NEAREST)
+            image = transforms.functional.rotate(
+                image,
+                angle,
+                interpolation=transforms.InterpolationMode.BILINEAR,
+                fill=255,
+            )  # Fill white
+            mask = transforms.functional.rotate(
+                mask, angle, fill=0
+            )  # Fill black (background)
 
+            # Color jitter (only for image)
+            image = transforms.ColorJitter(
+                brightness=0.3, contrast=0.3, saturation=0.2
+            )(image)
         # Convert to tensor
         image = transforms.ToTensor()(image)
-        
+
         # Normalize (only image)
         if self.transform:
             image = self.transform(image)
         else:
-            image = transforms.Normalize(mean=[0.485, 0.456, 0.406], 
-                                        std=[0.229, 0.224, 0.225])(image)
+            image = transforms.Normalize(
+                mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+            )(image)
 
         # Process mask
         mask_np = np.array(mask)
-        allowed_classes = {1, 2, 3, 4}
-        mask_np = np.where(np.isin(mask_np, list(allowed_classes)), mask_np, 0)
         mask_tensor = torch.from_numpy(mask_np).long()
-        
+
         return image, mask_tensor
 
 
@@ -207,121 +182,6 @@ def custom_collate(batch):
     images = torch.stack([item[0] for item in batch])
     masks = torch.stack([item[1] for item in batch])
     return images, masks
-
-
-# ============ ATTENTION MODULE ============
-class AttentionBlock(nn.Module):
-    """Attention mechanism to focus on thin features like walls"""
-
-    def __init__(self, F_g, F_l, F_int):
-        super(AttentionBlock, self).__init__()
-        self.W_g = nn.Sequential(
-            nn.Conv2d(F_g, F_int, kernel_size=1, padding=0, bias=True),
-            nn.BatchNorm2d(F_int),
-        )
-        self.W_x = nn.Sequential(
-            nn.Conv2d(F_l, F_int, kernel_size=1, padding=0, bias=True),
-            nn.BatchNorm2d(F_int),
-        )
-        self.psi = nn.Sequential(
-            nn.Conv2d(F_int, 1, kernel_size=1, padding=0, bias=True),
-            nn.BatchNorm2d(1),
-            nn.Sigmoid(),
-        )
-        self.relu = nn.ReLU(inplace=True)
-
-    def forward(self, g, x):
-        g1 = self.W_g(g)
-        x1 = self.W_x(x)
-        psi = self.relu(g1 + x1)
-        psi = self.psi(psi)
-        return x * psi
-
-
-# ============ MODEL COMPONENTS ============
-class DoubleConv(nn.Module):
-    def __init__(self, in_channels, out_channels, dropout=False):
-        super(DoubleConv, self).__init__()
-        layers = [
-            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-        ]
-        if dropout:
-            layers.append(nn.Dropout2d(0.3))
-        self.net = nn.Sequential(*layers)
-
-    def forward(self, x):
-        return self.net(x)
-
-
-class ResNet50_UNet_Attention(nn.Module):
-    """U-Net with ResNet50 backbone and attention gates for thin feature detection"""
-
-    def __init__(self, num_classes):
-        super(ResNet50_UNet_Attention, self).__init__()
-        resnet = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
-
-        # Encoder (ResNet50 backbone)
-        self.encoder0 = nn.Sequential(resnet.conv1, resnet.bn1, resnet.relu)
-        self.pool0 = resnet.maxpool
-        self.encoder1 = resnet.layer1  # 256 channels
-        self.encoder2 = resnet.layer2  # 512 channels
-        self.encoder3 = resnet.layer3  # 1024 channels
-        self.encoder4 = resnet.layer4  # 2048 channels
-
-        # Attention gates
-        self.att4 = AttentionBlock(F_g=1024, F_l=1024, F_int=512)
-        self.att3 = AttentionBlock(F_g=512, F_l=512, F_int=256)
-        self.att2 = AttentionBlock(F_g=256, F_l=256, F_int=128)
-        self.att1 = AttentionBlock(F_g=64, F_l=64, F_int=32)
-
-        # Decoder with attention
-        self.up4 = nn.ConvTranspose2d(2048, 1024, kernel_size=2, stride=2)
-        self.dec4 = DoubleConv(2048, 1024, dropout=True)
-
-        self.up3 = nn.ConvTranspose2d(1024, 512, kernel_size=2, stride=2)
-        self.dec3 = DoubleConv(1024, 512, dropout=True)
-
-        self.up2 = nn.ConvTranspose2d(512, 256, kernel_size=2, stride=2)
-        self.dec2 = DoubleConv(512, 256, dropout=False)
-
-        self.up1 = nn.ConvTranspose2d(256, 64, kernel_size=2, stride=2)
-        self.dec1 = DoubleConv(128, 64, dropout=False)
-
-        self.final_conv = nn.Conv2d(64, num_classes, kernel_size=1)
-
-    def forward(self, x):
-        # Encoder
-        e0 = self.encoder0(x)  # [B,64,H/2,W/2]
-        p0 = self.pool0(e0)  # [B,64,H/4,W/4]
-        e1 = self.encoder1(p0)  # [B,256,H/4,W/4]
-        e2 = self.encoder2(e1)  # [B,512,H/8,W/8]
-        e3 = self.encoder3(e2)  # [B,1024,H/16,W/16]
-        e4 = self.encoder4(e3)  # [B,2048,H/32,W/32]
-
-        # Decoder with attention gates
-        d4 = self.up4(e4)
-        e3_att = self.att4(g=d4, x=e3)
-        d4 = self.dec4(torch.cat([d4, e3_att], dim=1))
-
-        d3 = self.up3(d4)
-        e2_att = self.att3(g=d3, x=e2)
-        d3 = self.dec3(torch.cat([d3, e2_att], dim=1))
-
-        d2 = self.up2(d3)
-        e1_att = self.att2(g=d2, x=e1)
-        d2 = self.dec2(torch.cat([d2, e1_att], dim=1))
-
-        d1 = self.up1(d2)
-        e0_att = self.att1(g=d1, x=e0)
-        d1 = self.dec1(torch.cat([d1, e0_att], dim=1))
-
-        out = self.final_conv(d1)
-        return out
 
 
 # ============ LOSS FUNCTIONS ============
@@ -344,9 +204,9 @@ def train_epoch(
     model, dataloader, optimizer, criterion, device, num_classes, use_boundary_loss=True
 ):
     model.train()
+    components = np.zeros(4)
     running_loss = 0.0
-    running_dice = 0.0
-    running_iou = 0.0
+    matrix = np.zeros((5, 5), dtype=np.int64)
 
     for imgs, masks in tqdm(dataloader, desc="Training", leave=False):
         imgs, masks = imgs.to(device), masks.to(device)
@@ -363,7 +223,12 @@ def train_epoch(
 
         if use_boundary_loss:
             b_loss = boundary_loss(outputs, masks, num_classes)
-            w_loss = small_object_loss(outputs, masks, class_id=3, num_classes=num_classes)
+            w_loss = small_object_loss(
+                outputs, masks, class_id=3, num_classes=num_classes
+            )
+            components += np.array(
+                [v.item() for v in (ce_loss, d_loss, b_loss, w_loss)]
+            ) * imgs.size(0)
             loss = ce_loss + d_loss + 0.2 * b_loss + 0.3 * w_loss
         else:
             loss = ce_loss + d_loss
@@ -378,18 +243,30 @@ def train_epoch(
         running_loss += loss.item() * imgs.size(0)
 
         preds = torch.argmax(outputs, dim=1)
-        running_dice += calculate_dice(preds, masks, num_classes).item() * imgs.size(0)
-        running_iou += calculate_iou(preds, masks, num_classes).item() * imgs.size(0)
+        matrix += counts(masks.detach().cpu().numpy(), preds.detach().cpu().numpy())
 
     N = len(dataloader.dataset)
-    return running_loss / N, running_dice / N, running_iou / N
+    print(
+        json.dumps(
+            dict(
+                train_loss_components=dict(
+                    zip(("ce", "dice", "boundary", "window"), (components / N).tolist())
+                )
+            )
+        )
+    )
+    metrics = report(matrix)
+    return (
+        running_loss / N,
+        metrics["foreground_f1"] or 0.0,
+        metrics["foreground_iou"] or 0.0,
+    )
 
 
 def val_epoch(model, dataloader, criterion, device, num_classes):
     model.eval()
     running_loss = 0.0
-    running_dice = 0.0
-    running_iou = 0.0
+    matrix = np.zeros((5, 5), dtype=np.int64)
 
     with torch.no_grad():
         for imgs, masks in tqdm(dataloader, desc="Validation", leave=False):
@@ -407,15 +284,15 @@ def val_epoch(model, dataloader, criterion, device, num_classes):
             running_loss += loss.item() * imgs.size(0)
 
             preds = torch.argmax(outputs, dim=1)
-            running_dice += calculate_dice(
-                preds, masks, num_classes
-            ).item() * imgs.size(0)
-            running_iou += calculate_iou(preds, masks, num_classes).item() * imgs.size(
-                0
-            )
+            matrix += counts(masks.cpu().numpy(), preds.cpu().numpy())
 
     N = len(dataloader.dataset)
-    return running_loss / N, running_dice / N, running_iou / N
+    metrics = report(matrix)
+    return (
+        running_loss / N,
+        metrics["foreground_f1"] or 0.0,
+        metrics["foreground_iou"] or 0.0,
+    )
 
 
 # ============ VISUALIZATION ============
@@ -459,7 +336,7 @@ def visualize_predictions(
     for i in range(num_samples):
         # Original Image
         axes[i, 0].imshow(imgs_denorm[i].clip(0, 1))
-        axes[i, 0].set_title(f"Original Image {i+1}", fontsize=12, fontweight="bold")
+        axes[i, 0].set_title(f"Original Image {i + 1}", fontsize=12, fontweight="bold")
         axes[i, 0].axis("off")
 
         # Ground Truth
@@ -549,29 +426,60 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    # === PATHS - UPDATE THESE ===
-    img_dir_train = r"C:\Users\LENOVO\Downloads\TrainModel\TrainModel\ImagesReal\train"
-    mask_dir_train = r"C:\Users\LENOVO\Downloads\TrainModel\TrainModel\MasksReal\train"
-    img_dir_val = r"C:\Users\LENOVO\Downloads\TrainModel\TrainModel\ImagesReal\val"
-    mask_dir_val = r"C:\Users\LENOVO\Downloads\TrainModel\TrainModel\MasksReal\val"
-    img_dir_test = r"C:\Users\LENOVO\Downloads\TrainModel\TrainModel\ImagesReal\test"     
-    mask_dir_test = r"C:\Users\LENOVO\Downloads\TrainModel\TrainModel\MasksReal\test"     
-
+    parser = argparse.ArgumentParser()
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument(
+        "--imagenet",
+        action="store_true",
+        help="Initialize from pretrained torchvision weights",
+    )
+    args = parser.parse_args()
+    rows = [json.loads(line) for line in args.manifest.read_text().splitlines()]
+    root = args.manifest.parent
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    img_dir_train, mask_dir_train = root / "images/train", root / "masks/train"
+    img_dir_val, mask_dir_val = root / "images/val", root / "masks/val"
+    for r in rows:
+        for kind in ("image", "mask"):
+            if sha(root / r[kind]) != r[kind + "_sha256"]:
+                raise ValueError("Dataset digest mismatch")
+    args.out.mkdir(parents=True, exist_ok=False)
+    (args.out / "configuration.json").write_text(
+        json.dumps(
+            dict(
+                manifest=sha(args.manifest),
+                seed=args.seed,
+                torch=torch.__version__,
+                device=str(device),
+                epochs=args.epochs,
+                imagenet=args.imagenet,
+                preprocess="stretch",
+            )
+        )
+    )
     # === DATA TRANSFORMS ===
-    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    normalize = transforms.Normalize(
+        mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+    )
 
     # === DATASETS ===
     train_dataset = SegmentationDataset(
-        img_dir_train, mask_dir_train, 
-        transform=normalize,
-        augment=True
+        img_dir_train, mask_dir_train, transform=normalize, augment=True
     )
     val_dataset = SegmentationDataset(
-        img_dir_val, mask_dir_val, 
-        transform=normalize,
-        augment=False
+        img_dir_val, mask_dir_val, transform=normalize, augment=False
     )
 
+    for split, dataset in (("train", train_dataset), ("val", val_dataset)):
+        if {Path(p).resolve() for p in dataset.image_paths} != {
+            (root / r["image"]).resolve() for r in rows if r["split"] == split
+        }:
+            raise ValueError("Dataset membership differs from manifest")
     print(f"Train: {len(train_dataset)} images | Val: {len(val_dataset)} images")
 
     if len(train_dataset) == 0 or len(val_dataset) == 0:
@@ -597,7 +505,10 @@ if __name__ == "__main__":
 
     # === MODEL WITH ATTENTION ===
     num_classes = 5  # 0=bg, 1=walls, 2=doors, 3=windows, 4=floors
-    model = ResNet50_UNet_Attention(num_classes=num_classes).to(device)
+    model = ResNet50_UNet_Attention(
+        num_classes=num_classes,
+        weights=models.ResNet50_Weights.DEFAULT if args.imagenet else None,
+    ).to(device)
 
     # === CRITICAL: CLASS WEIGHTS FOR THIN FEATURES ===
     # Class mapping: 0=bg, 1=walls, 2=doors, 3=windows, 4=floors
@@ -617,15 +528,15 @@ if __name__ == "__main__":
     criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=0.0)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=3, verbose=True
+        optimizer, mode="min", factor=0.5, patience=3
     )
 
     # === TRAINING CONFIG ===
-    epochs = 50
-    best_val_dice = 0.0
+    epochs = args.epochs
+    best_val_dice = -1.0
     patience = 10
     patience_counter = 0
-    save_dir = "results"
+    save_dir = str(args.out)
     os.makedirs(save_dir, exist_ok=True)
 
     history = {
@@ -644,9 +555,9 @@ if __name__ == "__main__":
     print("\nStarting training with BOUNDARY-AWARE LOSS for thin walls...\n")
 
     for epoch in range(epochs):
-        print(f"{'='*70}")
-        print(f"Epoch {epoch+1}/{epochs}")
-        print(f"{'='*70}")
+        print(f"{'=' * 70}")
+        print(f"Epoch {epoch + 1}/{epochs}")
+        print(f"{'=' * 70}")
 
         # Train with boundary loss
         train_loss, train_dice, train_iou = train_epoch(
@@ -711,7 +622,7 @@ if __name__ == "__main__":
         # === SAVE VISUALIZATIONS EVERY 5 EPOCHS ===
         if (epoch + 1) % 5 == 0:
             pred_path = os.path.join(
-                save_dir, f"predictions_epoch_{epoch+1:03d}_{timestamp}.png"
+                save_dir, f"predictions_epoch_{epoch + 1:03d}_{timestamp}.png"
             )
             visualize_predictions(
                 model, val_loader, device, epoch + 1, num_samples=5, save_path=pred_path
@@ -736,139 +647,7 @@ if __name__ == "__main__":
     print("   0: Background, 1: Walls, 2: Doors, 3: Windows, 4: Floors")
     print("\nClass weights used:")
     print("   Background: 0.5, Walls: 3.0, Doors: 3.5, Windows: 5.0, Floors: 1.0")
-    
-    
-    if os.path.exists(img_dir_test) and os.path.exists(mask_dir_test):
-        print("\n" + "="*70)
-        print("EVALUATING ON TEST SET...")
-        print("="*70)
-        
-        test_dataset = SegmentationDataset(
-            img_dir_test, 
-            mask_dir_test,
-            transform=normalize,
-            augment=False
-        )
-        
-        print(f"Test set: {len(test_dataset)} images")
-        
-        if len(test_dataset) > 0:
-            test_loader = DataLoader(
-                test_dataset,
-                batch_size=4,
-                shuffle=False,
-                collate_fn=custom_collate,
-                num_workers=4,
-                pin_memory=True
-            )
-            
-            # Load best model
-            print("Loading best model...")
-            checkpoint = torch.load(os.path.join(save_dir, "best_model.pth"))
-            model.load_state_dict(checkpoint['model_state_dict'])
-            
-            # Evaluate
-            print("Running evaluation...")
-            test_loss, test_dice, test_iou = val_epoch(
-                model, test_loader, criterion, device, num_classes
-            )
-            
-            print("\n" + "="*70)
-            print("FINAL TEST SET RESULTS:")
-            print("="*70)
-            print(f"   Loss: {test_loss:.4f}")
-            print(f"   Dice: {test_dice:.4f}")
-            print(f"   IoU:  {test_iou:.4f}")
-            print("="*70 + "\n")
-            
-            # Save test results to JSON
-            test_results = {
-                "test_loss": float(test_loss),
-                "test_dice": float(test_dice),
-                "test_iou": float(test_iou),
-                "best_val_dice": float(best_val_dice)
-            }
-            test_results_path = os.path.join(save_dir, f"test_results_{timestamp}.json")
-            with open(test_results_path, "w") as f:
-                json.dump(test_results, f, indent=4)
-            print(f"Test results saved to: {test_results_path}\n")
-        else:
-            print("Test set is empty!")
-    else:
-        print("\nTest set not found - skipping test evaluation")
-        print(f"   Expected at: {img_dir_test}\n")
 
-
-# ============ INFERENCE WITH ROTATION INVARIANCE (FOR FRONTEND) ============
-def predict_with_tta(model, image, device, num_classes=5):
-    """
-    Test-Time Augmentation: Predict on multiple rotations and average results
-    Makes model work on images at ANY angle - USE THIS IN YOUR FRONTEND!
-    
-    Args:
-        model: Trained segmentation model
-        image: Preprocessed image tensor [C, H, W]
-        device: torch device
-        num_classes: Number of segmentation classes
-    
-    Returns:
-        prediction: Segmented mask [H, W] with class labels
-    """
-    model.eval()
-    predictions = []
-    
-    # Test on original + 3 rotations (0°, 90°, 180°, 270°)
-    angles = [0, 90, 180, 270]
-    
-    with torch.no_grad():
-        for angle in angles:
-            # Rotate image
-            img_rotated = transforms.functional.rotate(image, angle)
-            img_batch = img_rotated.unsqueeze(0).to(device)
-            
-            # Predict
-            output = model(img_batch)
-            output = F.interpolate(output, size=(512, 512), mode='bilinear', align_corners=False)
-            output_soft = torch.softmax(output, dim=1)
-            
-            # Rotate prediction BACK to original orientation
-            output_soft = output_soft.squeeze(0)  # Remove batch dim [C, H, W]
-            
-            # Rotate each class channel back
-            rotated_back = []
-            for c in range(output_soft.shape[0]):
-                channel = output_soft[c].unsqueeze(0).unsqueeze(0)  # [1, 1, H, W]
-                channel_rotated = transforms.functional.rotate(channel, -angle, fill=0)
-                rotated_back.append(channel_rotated.squeeze(0).squeeze(0))
-            
-            output_soft_back = torch.stack(rotated_back, dim=0)  # [C, H, W]
-            predictions.append(output_soft_back)
-    
-    # Average all predictions
-    final_pred_soft = torch.stack(predictions).mean(dim=0)  # [C, H, W]
-    final_pred = torch.argmax(final_pred_soft, dim=0)  # [H, W]
-    
-    return final_pred.cpu().numpy()
-
-
-# Example usage in your frontend:
-"""
-# Load model
-model = ResNet50_UNet_Attention(num_classes=5).to(device)
-checkpoint = torch.load('results/best_model.pth')
-model.load_state_dict(checkpoint['model_state_dict'])
-
-# Prepare image (same preprocessing as training)
-from PIL import Image
-image = Image.open('test_floorplan.jpg').convert('RGB')
-image = image.resize((512, 512))
-image_tensor = transforms.ToTensor()(image)
-image_tensor = transforms.Normalize(mean=[0.485, 0.456, 0.406], 
-                                    std=[0.229, 0.224, 0.225])(image_tensor)
-
-# Predict with rotation invariance
-prediction = predict_with_tta(model, image_tensor, device)
-
-# prediction is now a numpy array [512, 512] with values 0-4
-# 0=background, 1=walls, 2=doors, 3=windows, 4=floors
-"""
+    print(
+        "Final-test evaluation is a separate frozen-release command: python -m training.confusion"
+    )

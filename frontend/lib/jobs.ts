@@ -1,0 +1,82 @@
+export type Job = {
+  job_id: string;
+  state: string;
+  revision: number;
+  mask_revision: number | null;
+  width_px: number;
+  height_px: number;
+  expires_at: number;
+  available_artifacts: string[];
+  error_code: string | null;
+  warnings: string[];
+  scale_mode: string | null;
+};
+export type Session = { id: string; token: string };
+export const base = "/api/v1/jobs";
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+export async function api(
+  url: string,
+  session: Session | null,
+  options: RequestInit = {},
+) {
+  const headers = new Headers(options.headers);
+  if (session) headers.set("Authorization", "Bearer " + session.token);
+  const r = await fetch(url, { ...options, headers, cache: "no-store" });
+  if (!r.ok) {
+    const detail = await r.json().catch(() => ({}));
+    throw new ApiError(
+      r.status,
+      detail.error?.message || "Request failed (" + r.status + ")",
+    );
+  }
+  return r;
+}
+export function endpoint(s: Session, tail = "") {
+  return base + "/" + s.id + tail;
+}
+export const palette = [
+  [246, 246, 243],
+  [68, 74, 80],
+  [175, 76, 49],
+  [44, 143, 172],
+  [220, 198, 158],
+];
+export const classes = ["Background", "Wall", "Door", "Window", "Floor"];
+
+// Encode 8-bit grayscale PNG. Canvas.toBlob emits color pixels, which cannot represent the label contract.
+export async function encodeMask(labels: Uint8Array, w: number, h: number) {
+  const u32 = (v: number) => new Uint8Array([v >>> 24, v >>> 16, v >>> 8, v]);
+  function chunk(name: string, data: Uint8Array) {
+    const type = new TextEncoder().encode(name);
+    let crc = 0xffffffff;
+    for (const bytes of [type, data])
+      for (const b of bytes) {
+        crc ^= b;
+        for (let k = 0; k < 8; k++)
+          crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+      }
+    return new Blob([u32(data.length), type, new Uint8Array(data), u32(~crc)]);
+  }
+  const rows = new Uint8Array((w + 1) * h);
+  for (let y = 0; y < h; y++)
+    rows.set(labels.subarray(y * w, (y + 1) * w), y * (w + 1) + 1);
+  const zipped = await new Response(
+    new Blob([rows]).stream().pipeThrough(new CompressionStream("deflate")),
+  ).arrayBuffer();
+  return new Blob(
+    [
+      new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      chunk("IHDR", new Uint8Array([...u32(w), ...u32(h), 8, 0, 0, 0, 0])),
+      chunk("IDAT", new Uint8Array(zipped)),
+      chunk("IEND", new Uint8Array()),
+    ],
+    { type: "image/png" },
+  );
+}

@@ -17,7 +17,7 @@ export function Footer() {
           {/* Pipeline Info */}
           <div className="text-center">
             <p className="text-sm text-muted-foreground font-mono">
-              Image Upload → AI Segmentation (ResNet50-UNet) → 3D Conversion (Trimesh) → OBJ Export
+              Image Upload → AI Segmentation (ResNet50-UNet) → 3D Conversion (Trimesh) → GLB / OBJ Export
             </p>
           </div>
 
