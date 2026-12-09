@@ -1,222 +1,139 @@
-import os
+"""Convert supported SVG polygons to source-raster coordinates; reject ambiguous mappings."""
+
+import argparse
+import re
 import xml.etree.ElementTree as ET
-from tqdm import tqdm
+from pathlib import Path
+import numpy as np
 
-SVG_NS = "http://www.w3.org/2000/svg"
-NS_MAP = {'svg': SVG_NS}
+NUMBER = r"[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[Ee][-+]?\d+)?"
 
-def parse_svg_with_group_classes(svg_path, classes_to_extract):
-    """
-    Parses SVG with polygons nested inside <g> groups having class names.
-    Extracts polygons with their parent's class attribute as their class name.
-    
-    FIXED: High precision coordinate storage (6 decimals instead of 2)
-    
-    Classes to extract:
-    - Wall, Door, Window: Extracted as-is
-    - Any class starting with 'Space': Extracted and mapped to 'Floor'
-    """
-    tree = ET.parse(svg_path)
-    root = tree.getroot()
 
-    polygons = []
-    classes_to_extract_lower = {cls.lower() for cls in classes_to_extract}
+def numbers(text):
+    if re.sub(NUMBER, "", text).strip(" ,\t\n\r"):
+        raise ValueError("Unsupported coordinate syntax")
+    return [float(x) for x in re.findall(NUMBER, text)]
 
-    def recurse_group(group_elem, current_class=None):
-        group_class_attr = group_elem.get('class', None)
-        group_class = None
 
-        if group_class_attr:
-            for cls in group_class_attr.split():
-                cls_lower = cls.lower()
-                if cls_lower in classes_to_extract_lower or cls_lower.startswith('space'):
-                    group_class = cls
-                    break
+def transform(value):
+    result = np.eye(3)
+    for op, args in re.findall(r"(\w+)\s*\(([^)]*)\)", value):
+        v = numbers(args)
+        m = np.eye(3)
+        if op == "matrix" and len(v) == 6:
+            a, b, c, d, e, f = v
+            m = np.array([[a, c, e], [b, d, f], [0, 0, 1]])
+        elif op == "translate" and len(v) in (1, 2):
+            m[:2, 2] = [v[0], v[1] if len(v) == 2 else 0]
+        elif op == "scale" and len(v) in (1, 2):
+            m[0, 0], m[1, 1] = v[0], v[-1]
+        elif op == "rotate" and len(v) in (1, 3):
+            a = np.deg2rad(v[0])
+            m[:2, :2] = [[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]
+            if len(v) == 3:
+                m[:2, 2] = v[1:] - m[:2, :2] @ v[1:]
+        else:
+            raise ValueError("Unsupported SVG transform")
+        result = result @ m
+    if re.sub(r"\w+\s*\([^)]*\)", "", value).strip(" ,"):
+        raise ValueError("Malformed transform")
+    return result
 
-        if group_class is None:
-            group_class = current_class
 
-        for elem in group_elem:
-            if elem.tag == f'{{{SVG_NS}}}polygon':
-                if group_class:
-                    cls_lower = group_class.lower()
-                    if cls_lower in classes_to_extract_lower or cls_lower.startswith('space'):
-                        points_str = elem.get('points')
-                        if points_str:
-                            pts = []
-                            for pair in points_str.strip().split():
-                                if ',' not in pair:
-                                    continue
-                                try:
-                                    x, y = map(float, pair.split(','))
-                                    pts.append((x, y))
-                                except ValueError:
-                                    continue
-                            if pts:
-                                # Normalize: all Space* -> 'Floor'
-                                if group_class.lower().startswith('space'):
-                                    normalized_name = 'Floor'
-                                else:
-                                    normalized_name = group_class
-                                
-                                polygons.append({
-                                    'name': normalized_name,
-                                    'points': pts,
-                                    'original_name': group_class
-                                })
+def parse_svg_with_group_classes(svg_path, classes_to_extract, size=None):
+    root = ET.parse(svg_path).getroot()
+    view = numbers(root.get("viewBox", ""))
+    matrix = np.eye(3)
+    if size:
+        if not view:
+            if not all(root.get(k) for k in ("width", "height")):
+                raise ValueError("Missing SVG coordinate frame")
+            view = [
+                0,
+                0,
+                *[float(root.get(k).removesuffix("px")) for k in ("width", "height")],
+            ]
+        x, y, w, h = view
+        if min(w, h) <= 0:
+            raise ValueError("Invalid viewBox")
+        sx, sy = size[0] / w, size[1] / h
+        if root.get(
+            "preserveAspectRatio", "xMidYMid meet"
+        ) != "none" and not np.isclose(sx, sy, rtol=0.002):
+            raise ValueError("Confirm SVG/raster aspect mapping")
+        matrix = np.array([[sx, 0, -x * sx], [0, sy, -y * sy], [0, 0, 1]])
+    lookup = {k.lower(): k.title() for k in classes_to_extract}
+    items = []
 
-            elif elem.tag == f'{{{SVG_NS}}}g':
-                recurse_group(elem, group_class)
+    def visit(node, label, frame):
+        tag = node.tag.split("}")[-1]
+        if tag in ("defs", "metadata", "title", "desc"):
+            return
+        for token in node.get("class", "").lower().split():
+            if token.startswith("space"):
+                label = "Floor"
+                break
+            if token in lookup:
+                label = lookup[token]
+                break
+        frame = frame @ transform(node.get("transform", ""))
+        if tag == "polygon" and label:
+            coords = np.array(numbers(node.get("points", ""))).reshape(-1, 2)
+            coords = coords @ frame[:2, :2].T + frame[:2, 2]
+            if len(set(map(tuple, coords))) < 3 or not np.isfinite(coords).all():
+                raise ValueError("Invalid polygon")
+            if (
+                abs(
+                    np.dot(coords[:, 0], np.roll(coords[:, 1], 1))
+                    - np.dot(coords[:, 1], np.roll(coords[:, 0], 1))
+                )
+                < 1e-8
+            ):
+                raise ValueError("Degenerate polygon")
+            if size and ((coords < 0).any() or (coords > size).any()):
+                raise ValueError("Polygon outside reference image")
+            items.append(dict(name=label, points=coords.tolist()))
+        elif label and tag in (
+            "path",
+            "rect",
+            "line",
+            "polyline",
+            "use",
+            "ellipse",
+            "circle",
+        ):
+            raise ValueError("Unsupported labeled SVG shape: " + tag)
+        for child in node:
+            visit(child, label, frame)
 
-    recurse_group(root)
-    return polygons
+    visit(root, None, matrix)
+    if not items:
+        raise ValueError("No supported annotations")
+    return items
 
 
 def create_annotation_xml(polygons, output_path):
-    """
-    Creates annotation XML with standardized class names.
-    
-    FIXED: High precision coordinates (6 decimals instead of 2)
-    Classes: Wall, Door, Window, Floor (all Space* classes become Floor)
-    """
-    annotation = ET.Element('annotation')
-
-    for poly in polygons:
-        obj = ET.SubElement(annotation, 'object')
-
-        # Use normalized name (Floor instead of Space*)
-        ET.SubElement(obj, 'name').text = poly['name']
-        ET.SubElement(obj, 'pose').text = 'v'
-
-        points_el = ET.SubElement(obj, 'points')
-        for x, y in poly['points']:
-            point_el = ET.SubElement(points_el, 'point')
-            # ✅ FIXED: 6 decimal precision (was 2)
-            ET.SubElement(point_el, 'x').text = f"{x:.6f}"
-            ET.SubElement(point_el, 'y').text = f"{y:.6f}"
-
-        ET.SubElement(obj, 'truncated').text = '0'
-        ET.SubElement(obj, 'difficult').text = '0'
-
-        # Bounding box
-        xs = [p[0] for p in poly['points']]
-        ys = [p[1] for p in poly['points']]
-        bndbox = ET.SubElement(obj, 'bndbox')
-        ET.SubElement(bndbox, 'xmin').text = f"{min(xs):.6f}"
-        ET.SubElement(bndbox, 'ymin').text = f"{min(ys):.6f}"
-        ET.SubElement(bndbox, 'xmax').text = f"{max(xs):.6f}"
-        ET.SubElement(bndbox, 'ymax').text = f"{max(ys):.6f}"
-
-    tree = ET.ElementTree(annotation)
-    ET.indent(tree, space="  ")
-    tree.write(output_path, encoding='utf-8', xml_declaration=True)
+    root = ET.Element("annotation")
+    for p in polygons:
+        obj = ET.SubElement(root, "object")
+        ET.SubElement(obj, "name").text = p["name"]
+        points = ET.SubElement(obj, "points")
+        for x, y in p["points"]:
+            pt = ET.SubElement(points, "point")
+            ET.SubElement(pt, "x").text = f"{x:.6f}"
+            ET.SubElement(pt, "y").text = f"{y:.6f}"
+    ET.ElementTree(root).write(output_path, encoding="utf-8", xml_declaration=True)
 
 
-def process_folder(folder_path, classes_to_extract):
-    """Process a single folder containing model.svg"""
-    svg_file = os.path.join(folder_path, 'model.svg')
-    if not os.path.exists(svg_file):
-        return False, 0
-
-    polygons = parse_svg_with_group_classes(svg_file, classes_to_extract)
-    if not polygons:
-        return False, 0
-
-    # Count polygons by class
-    class_counts = {}
-    for poly in polygons:
-        cls = poly['name']
-        class_counts[cls] = class_counts.get(cls, 0) + 1
-
-    xml_path = os.path.join(folder_path, 'annotation.xml')
-    create_annotation_xml(polygons, xml_path)
-    
-    return True, class_counts
-
-
-def process_root_directory(root_dir, classes_to_extract):
-    """Process all folders in root directory with progress bar"""
-    # First, count total folders
-    svg_folders = []
-    for dirpath, dirnames, filenames in os.walk(root_dir):
-        if 'model.svg' in filenames:
-            svg_folders.append(dirpath)
-    
-    print(f"Found {len(svg_folders)} folders with model.svg")
-    
-    count = 0
-    total_class_counts = {}
-    failed_folders = []
-
-    for dirpath in tqdm(svg_folders, desc="Converting SVG to XML"):
-        success, class_counts = process_folder(dirpath, classes_to_extract)
-        if success:
-            count += 1
-            # Accumulate class counts
-            for cls, cnt in class_counts.items():
-                total_class_counts[cls] = total_class_counts.get(cls, 0) + cnt
-        else:
-            failed_folders.append(dirpath)
-
-    print(f"\n{'='*70}")
-    print(f"CONVERSION SUMMARY")
-    print(f"{'='*70}")
-    print(f"✓ Successfully processed: {count} folders")
-    print(f"✗ Failed: {len(failed_folders)} folders")
-    print(f"\nTotal polygons extracted by class:")
-    for cls, cnt in sorted(total_class_counts.items()):
-        print(f"  {cls:10s}: {cnt:,} polygons")
-    print(f"{'='*70}\n")
-
-    if failed_folders and len(failed_folders) <= 10:
-        print("Failed folders:")
-        for folder in failed_folders:
-            print(f"  - {folder}")
-    elif len(failed_folders) > 10:
-        print(f"Failed folders (showing first 10 of {len(failed_folders)}):")
-        for folder in failed_folders[:10]:
-            print(f"  - {folder}")
-
-    return count, len(failed_folders)
-
-
-if __name__ == '__main__':
-    # ========== CONFIGURATION ==========
-    
-    # Classes to extract - matches training code requirements
-    # All Space* classes will automatically be converted to 'Floor'
-    classes = {
-        "Wall",    # Class 1 in training
-        "Door",    # Class 2 in training
-        "Window",  # Class 3 in training
-        # Space* classes will be converted to "Floor" (Class 4 in training)
-    }
-
-    # ✅ UPDATE THIS PATH to your CubiCasa5k dataset location
-    root_folder = r'C:\Users\Aditya\OneDrive\Documents\final_project_base\cubicasa5k'
-    
-    # ===================================
-
-    print(f"{'='*70}")
-    print("SVG TO XML CONVERTER (FIXED VERSION)")
-    print(f"{'='*70}")
-    print(f"Root folder: {root_folder}")
-    print(f"Extracting classes: {', '.join(classes)}")
-    print(f"All 'Space*' classes will be converted to 'Floor'")
-    print(f"Coordinate precision: 6 decimals (high precision)")
-    print(f"{'='*70}\n")
-    
-    if not os.path.exists(root_folder):
-        print(f"❌ ERROR: Root folder does not exist!")
-        print(f"   Path: {root_folder}")
-        print(f"\n   Please update the 'root_folder' variable in this script.")
-        exit(1)
-    
-    success_count, failed_count = process_root_directory(root_folder, classes)
-    
-    if success_count > 0:
-        print(f"\n✓ SUCCESS! {success_count} XML annotation files created.")
-        print(f"  Next step: Run mask_generation.py to create segmentation masks")
-    else:
-        print(f"\n❌ FAILED! No XML files were created.")
-        print(f"   Please check your SVG files and folder structure.")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("svg", type=Path)
+    parser.add_argument("xml", type=Path)
+    parser.add_argument("--size", nargs=2, type=int, required=True)
+    args = parser.parse_args()
+    if args.xml.exists():
+        raise FileExistsError(args.xml)
+    create_annotation_xml(
+        parse_svg_with_group_classes(args.svg, ["Wall", "Door", "Window"], args.size),
+        args.xml,
+    )

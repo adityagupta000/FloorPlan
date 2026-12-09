@@ -1,228 +1,234 @@
-"use client"
-
-import { useState, useCallback } from "react"
-import { UploadStep } from "@/components/workflow/upload-step"
-import { SegmentStep } from "@/components/workflow/segment-step"
-import { GenerateStep } from "@/components/workflow/generate-step"
-import { DownloadStep } from "@/components/workflow/download-step"
-import { StepIndicator } from "@/components/workflow/step-indicator"
-
-export type WorkflowStep = 1 | 2 | 3 | 4
-
-export interface WorkflowState {
-  currentStep: WorkflowStep
-  uploadedFilename: string | null
-  uploadedImageUrl: string | null
-  maskFilename: string | null
-  objFilename: string | null
-  isProcessing: boolean
-  error: string | null
-}
-
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api"
-
+"use client";
+import { useEffect, useRef, useState } from "react";
+import { ApiError, api, base, endpoint, Job, Session } from "@/lib/jobs";
+import { Review, Calibration } from "./workflow/review";
+import { Model3DViewer } from "./model-3d-viewer";
+import { StepIndicator } from "./workflow/step-indicator";
+export type WorkflowStep = 1 | 2 | 3 | 4;
 export function ProcessingWorkflow() {
-  const [state, setState] = useState<WorkflowState>({
-    currentStep: 1,
-    uploadedFilename: null,
-    uploadedImageUrl: null,
-    maskFilename: null,
-    objFilename: null,
-    isProcessing: false,
-    error: null,
-  })
-
-  const setError = useCallback((error: string | null) => {
-    setState((prev) => ({ ...prev, error }))
-  }, [])
-
-  const setProcessing = useCallback((isProcessing: boolean) => {
-    setState((prev) => ({ ...prev, isProcessing }))
-  }, [])
-
-  const handleUploadComplete = useCallback((filename: string, imageUrl: string) => {
-    setState((prev) => ({
-      ...prev,
-      uploadedFilename: filename,
-      uploadedImageUrl: imageUrl,
-      currentStep: 2,
-      error: null,
-    }))
-  }, [])
-
-  const handleSegmentComplete = useCallback((maskFilename: string) => {
-    setState((prev) => ({
-      ...prev,
-      maskFilename,
-      currentStep: 3,
-      error: null,
-    }))
-  }, [])
-
-  const handleGenerateComplete = useCallback((objFilename: string) => {
-    setState((prev) => ({
-      ...prev,
-      objFilename,
-      currentStep: 4,
-      error: null,
-    }))
-  }, [])
-
-  const handleReset = useCallback(() => {
-    setState({
-      currentStep: 1,
-      uploadedFilename: null,
-      uploadedImageUrl: null,
-      maskFilename: null,
-      objFilename: null,
-      isProcessing: false,
-      error: null,
-    })
-  }, [])
-
-  const runSegmentation = async () => {
-    if (!state.uploadedFilename) return
-
-    setProcessing(true)
-    setError(null)
-
-    try {
-      const response = await fetch(`${API_BASE_URL}/segment`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: state.uploadedFilename }),
-      })
-
-      const data = await response.json()
-
-      if (response.ok) {
-        handleSegmentComplete(data.mask_filename)
-      } else {
-        throw new Error(data.error || "Segmentation failed")
+  const [job, setJob] = useState<Job | null>(null),
+    [session, setSession] = useState<Session | null>(null),
+    [file, setFile] = useState<File | null>(null);
+  const [error, setError] = useState(""),
+    [busy, setBusy] = useState(false),
+    [mesh, setMesh] = useState(""),
+    [source, setSource] = useState("");
+  const generation = useRef(0);
+  const pending = Boolean(job && /_(queued|running)$/.test(job.state));
+  useEffect(() => {
+    if (!session || !pending) return;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>,
+      delay = 650;
+    async function poll() {
+      try {
+        const r = await api(endpoint(session!), session, {
+          signal: abort.signal,
+        });
+        const next = await r.json();
+        if (!abort.signal.aborted) {
+          setJob(next);
+          setError("");
+          if (/_(queued|running)$/.test(next.state))
+            timer = setTimeout(poll, delay);
+        }
+      } catch (e) {
+        if (!abort.signal.aborted) {
+          setError((e as Error).message);
+          if (e instanceof ApiError && [404, 410].includes(e.status)) {
+            setJob((old) =>
+              old
+                ? { ...old, state: "failed", error_code: "access_expired" }
+                : old,
+            );
+            return;
+          }
+          delay = Math.min(delay * 2, 8000);
+          timer = setTimeout(poll, delay);
+        }
       }
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "Segmentation failed")
+    }
+    poll();
+    return () => {
+      abort.abort();
+      clearTimeout(timer);
+    };
+  }, [pending, session]);
+  const completed = job?.state === "completed";
+  useEffect(() => {
+    if (!session) return;
+    const abort = new AbortController();
+    let url = "";
+    (async () => {
+      const r = await api(
+        endpoint(session, completed ? "/artifacts/glb" : "/artifacts/source"),
+        session,
+        { signal: abort.signal },
+      );
+      const blob = await r.blob();
+      if (!abort.signal.aborted) {
+        url = URL.createObjectURL(blob);
+        (completed ? setMesh : setSource)(url);
+      }
+    })().catch((e) => {
+      if (!abort.signal.aborted) setError(e.message);
+    });
+    return () => {
+      abort.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [session, completed]);
+  function reset() {
+    generation.current++;
+    setSession(null);
+    setJob(null);
+    setFile(null);
+    setError("");
+    setMesh("");
+    setSource("");
+    setBusy(false);
+  }
+  async function action(
+    stage: "upload" | "segment" | "geometry",
+    cal: Calibration | null = null,
+  ) {
+    const current = generation.current;
+    setBusy(true);
+    setError("");
+    try {
+      let r: Response;
+      if (stage === "upload") {
+        if (!file) return;
+        const data = new FormData();
+        data.append("image", file);
+        r = await api(base, null, { method: "POST", body: data });
+      } else {
+        if (!session) return;
+        r = await api(endpoint(session, "/" + stage), session, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            stage === "segment"
+              ? {}
+              : {
+                  mask_revision: job?.mask_revision,
+                  review_confirmed: true,
+                  calibration: cal,
+                },
+          ),
+        });
+      }
+      const data = await r.json();
+      if (current !== generation.current) return;
+      if (stage === "upload") {
+        const { access_token, ...status } = data;
+        setSession({ id: data.job_id, token: access_token });
+        setJob(status);
+      } else setJob(data);
+    } catch (e) {
+      if (current === generation.current) setError((e as Error).message);
     } finally {
-      setProcessing(false)
+      if (current === generation.current) setBusy(false);
     }
   }
-
-  const generate3DModel = async () => {
-    if (!state.maskFilename) return
-
-    setProcessing(true)
-    setError(null)
-
+  async function download(kind: string) {
+    if (!session) return;
     try {
-      const response = await fetch(`${API_BASE_URL}/generate3d`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mask_filename: state.maskFilename }),
-      })
-
-      const data = await response.json()
-
-      if (response.ok) {
-        handleGenerateComplete(data.obj_filename)
-      } else {
-        throw new Error(data.error || "3D generation failed")
-      }
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "3D generation failed")
-    } finally {
-      setProcessing(false)
+      const r = await api(endpoint(session, "/artifacts/" + kind), session);
+      const u = URL.createObjectURL(await r.blob());
+      const a = document.createElement("a");
+      a.href = u;
+      a.download = "floorplan." + kind;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(u), 1000);
+    } catch (e) {
+      setError((e as Error).message);
     }
   }
-
-  const downloadFile = async () => {
-    if (!state.objFilename) return
-
-    try {
-      const response = await fetch(`${API_BASE_URL}/download/${state.objFilename}`)
-
-      if (response.ok) {
-        const blob = await response.blob()
-        const url = window.URL.createObjectURL(blob)
-        const a = document.createElement("a")
-        a.href = url
-        a.download = state.objFilename
-        document.body.appendChild(a)
-        a.click()
-        window.URL.revokeObjectURL(url)
-        document.body.removeChild(a)
-      } else {
-        throw new Error("Download failed")
-      }
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "Download failed")
-    }
-  }
-
+  const step: WorkflowStep = !job
+    ? 1
+    : completed
+      ? 4
+      : job.mask_revision
+        ? 3
+        : 2;
   return (
-    <section id="workflow" className="py-20 bg-secondary/30">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        {/* Section Header */}
-        <div className="text-center mb-12">
-          <h2 className="text-3xl sm:text-4xl font-bold tracking-tight">Convert Your Floor Plan</h2>
-          <p className="mt-4 text-lg text-muted-foreground max-w-2xl mx-auto">
-            Follow these simple steps to transform your 2D floor plan into a detailed 3D model
-          </p>
-        </div>
-
-        {/* Step Indicator */}
-        <StepIndicator currentStep={state.currentStep} />
-
-        {/* Error Display */}
-        {state.error && (
-          <div className="mb-8 p-4 rounded-xl border border-destructive/50 bg-destructive/10 text-destructive max-w-4xl mx-auto">
-            <p className="text-sm font-medium">{state.error}</p>
-            <button onClick={() => setError(null)} className="mt-2 text-xs underline hover:no-underline">
-              Dismiss
+    <section id="workflow" className="py-16 px-4">
+      <div className="mx-auto max-w-3xl">
+        <StepIndicator currentStep={step} />
+        <div className="work-panel">
+          {!job && (
+            <>
+              <h2>Upload a floor plan</h2>
+              <p>
+                Choose a PNG or JPEG, up to 16 MiB. Keep this tab open to access
+                the result.
+              </p>
+              <input
+                aria-label="Floor plan image"
+                type="file"
+                accept="image/png,image/jpeg"
+                onChange={(e) => setFile(e.target.files?.[0] || null)}
+              />
+              <button disabled={!file || busy} onClick={() => action("upload")}>
+                Upload plan
+              </button>
+            </>
+          )}
+          {job?.state === "uploaded" && (
+            <>
+              <h2>Segment your plan</h2>
+              {source && (
+                <img
+                  src={source}
+                  alt="Uploaded floor plan"
+                  style={{ maxHeight: 300 }}
+                />
+              )}
+              <button disabled={busy} onClick={() => action("segment")}>
+                Run segmentation
+              </button>
+            </>
+          )}
+          {pending && <p role="status">{job?.state.replaceAll("_", " ")}…</p>}
+          {job?.state === "review" && session && (
+            <Review
+              job={job}
+              session={session}
+              update={setJob}
+              busy={busy}
+              generate={(cal) => action("geometry", cal)}
+            />
+          )}
+          {completed && (
+            <>
+              <h2>Your model</h2>
+              <p>Plan scale: {job.scale_mode}. Heights are assumed.</p>
+              {mesh && <Model3DViewer url={mesh} />}
+              <div className="controls">
+                <button onClick={() => download("glb")}>Download GLB</button>
+                <button onClick={() => download("obj")}>Download OBJ</button>
+              </div>
+            </>
+          )}
+          {job?.state === "failed" && (
+            <p role="alert">
+              Processing stopped: {job.error_code?.replaceAll("_", " ")}
+            </p>
+          )}
+          {job?.warnings
+            .filter((x) => x !== "review_segmentation")
+            .map((x) => (
+              <p key={x}>{x.replaceAll("_", " ")}</p>
+            ))}
+          {error && <p role="alert">{error}</p>}
+          {job && (
+            <button disabled={busy} className="secondary" onClick={reset}>
+              Start over
             </button>
-          </div>
-        )}
-
-        {/* Workflow Steps */}
-        <div className="max-w-4xl mx-auto">
-          {state.currentStep === 1 && (
-            <UploadStep
-              onUploadComplete={handleUploadComplete}
-              isProcessing={state.isProcessing}
-              setProcessing={setProcessing}
-              setError={setError}
-              apiBaseUrl={API_BASE_URL}
-            />
-          )}
-
-          {state.currentStep === 2 && (
-            <SegmentStep
-              imageUrl={state.uploadedImageUrl}
-              filename={state.uploadedFilename}
-              onSegment={runSegmentation}
-              onBack={handleReset}
-              isProcessing={state.isProcessing}
-            />
-          )}
-
-          {state.currentStep === 3 && (
-            <GenerateStep
-              imageUrl={state.uploadedImageUrl}
-              onGenerate={generate3DModel}
-              onBack={handleReset}
-              isProcessing={state.isProcessing}
-            />
-          )}
-
-          {state.currentStep === 4 && (
-            <DownloadStep
-              objFilename={state.objFilename}
-              onDownload={downloadFile}
-              onReset={handleReset}
-              apiBaseUrl={API_BASE_URL}
-            />
           )}
         </div>
       </div>
     </section>
-  )
+  );
 }

@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torchvision import models
 
 
@@ -63,9 +62,9 @@ class ResNet50_UNet_Attention(nn.Module):
     EXACT SAME ARCHITECTURE AS USED DURING TRAINING
     """
 
-    def __init__(self, num_classes=5):
+    def __init__(self, num_classes=5, weights=None):
         super(ResNet50_UNet_Attention, self).__init__()
-        resnet = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+        resnet = models.resnet50(weights=weights)
 
         # Encoder
         self.encoder0 = nn.Sequential(resnet.conv1, resnet.bn1, resnet.relu)
@@ -108,7 +107,7 @@ class ResNet50_UNet_Attention(nn.Module):
 
         # Decoder with attention
         d4 = self.up4(e4)
-        e3_att = self.att4(d4, e3)      # <-- MUST MATCH TRAINING
+        e3_att = self.att4(d4, e3)  # <-- MUST MATCH TRAINING
         d4 = self.dec4(torch.cat([d4, e3_att], dim=1))
 
         d3 = self.up3(d4)

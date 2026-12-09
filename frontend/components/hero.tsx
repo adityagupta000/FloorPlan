@@ -34,7 +34,7 @@ export function Hero() {
           {/* Subheading */}
           <p className="mt-6 text-lg sm:text-xl text-muted-foreground max-w-2xl mx-auto text-pretty">
             Upload your 2D floor plan and watch as our AI segments walls, doors, windows, and floors to generate a
-            detailed 3D OBJ model in seconds.
+            3D model you can review and download.
           </p>
 
           {/* CTAs */}
@@ -57,8 +57,8 @@ export function Hero() {
             </div>
             <div className="flex flex-col items-center p-6 rounded-xl border border-border bg-card/50 hover:border-primary/50 transition-colors">
               <Zap className="h-8 w-8 text-primary mb-3" />
-              <span className="text-2xl font-bold">&lt;30s</span>
-              <span className="text-sm text-muted-foreground">Processing Time</span>
+              <span className="text-2xl font-bold">GLB + OBJ</span>
+              <span className="text-sm text-muted-foreground">Download formats</span>
             </div>
             <div className="flex flex-col items-center p-6 rounded-xl border border-border bg-card/50 hover:border-primary/50 transition-colors">
               <Sparkles className="h-8 w-8 text-primary mb-3" />

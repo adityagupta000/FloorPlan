@@ -1,0 +1,9 @@
+.git
+**/__pycache__
+**/node_modules
+**/.next
+var
+models
+.env
+*.pth
+torchinductor_*

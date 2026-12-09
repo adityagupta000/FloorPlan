@@ -1,171 +1,286 @@
-from flask import Flask, request, jsonify, send_file
-from flask_cors import CORS
+"""Production WSGI entry point: waitress-serve --call backend.app:create_app."""
+
+import json
+import logging
 import os
-from werkzeug.utils import secure_filename
-from inference import run_segmentation
-from obj_generator import generate_obj_from_mask
-
-app = Flask(__name__)
-CORS(app)
-
-# Base directory (backend folder)
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# Folders (always valid regardless of where app is launched)
-UPLOAD_FOLDER = os.path.join(BASE_DIR, '../uploads')
-OUTPUT_FOLDER = os.path.join(BASE_DIR, '../outputs')
-
-ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg'}
-
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-os.makedirs(OUTPUT_FOLDER, exist_ok=True)
-
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-app.config['OUTPUT_FOLDER'] = OUTPUT_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB
+import shutil
+import sqlite3
+import threading
+import uuid
+from flask import Flask, g, jsonify, request, send_file
+from werkzeug.exceptions import HTTPException
+from .config import Settings
+from .images import Problem, decode_upload, read_mask, render_labels
+from .jobs import Store, calibration, digest, now
 
 
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+def create_app(config=None):
+    cfg = config or Settings.env()
+    store = Store(cfg)
+    app = Flask(__name__)
+    app.config.update(MAX_CONTENT_LENGTH=cfg.file_bytes + 65536, MAX_FORM_PARTS=3)
+    app.logger.setLevel(logging.INFO)
+    upload_slots = threading.BoundedSemaphore(2)
+    prefix = "/api/v1"
+    allowed = {
+        "source": "image/png",
+        "preview": "image/png",
+        "labels": "image/png",
+        "glb": "model/gltf-binary",
+        "obj": "text/plain",
+    }
 
+    @app.before_request
+    def begin():
+        g.request_id = uuid.uuid4().hex
 
-# -----------------------------------------------------
-# Health check
-# -----------------------------------------------------
-@app.route('/api/health', methods=['GET'])
-def health_check():
-    return jsonify({
-        'status': 'ok',
-        'message': 'Backend running'
-    }), 200
+    @app.after_request
+    def finish(response):
+        response.headers.update(
+            {
+                "X-Request-ID": g.request_id,
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            }
+        )
+        if response.status_code in (429, 503):
+            response.headers["Retry-After"] = "5"
+        app.logger.info(
+            json.dumps(
+                dict(
+                    request_id=g.request_id,
+                    route=str(request.url_rule),
+                    status=response.status_code,
+                    job_id=g.get("authorized_job"),
+                )
+            )
+        )
+        return response
 
-
-# -----------------------------------------------------
-# Upload floorplan
-# -----------------------------------------------------
-@app.route('/api/upload', methods=['POST'])
-def upload_image():
-    if 'image' not in request.files:
-        return jsonify({'error': 'No image field in request'}), 400
-
-    file = request.files['image']
-
-    if file.filename == '':
-        return jsonify({'error': 'No file selected'}), 400
-
-    if file and allowed_file(file.filename):
-        filename = secure_filename(file.filename)
-        save_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        file.save(save_path)
-
-        return jsonify({
-            'message': 'Image uploaded successfully',
-            'filename': filename,
-            'filepath': save_path.replace('\\', '/')
-        }), 200
-
-    return jsonify({
-        'error': 'Invalid file type. Allowed: PNG, JPG, JPEG'
-    }), 400
-
-
-# -----------------------------------------------------
-# Segmentation API
-# -----------------------------------------------------
-@app.route('/api/segment', methods=['POST'])
-def segment_image():
-    data = request.get_json()
-
-    if not data or 'filename' not in data:
-        return jsonify({'error': 'Missing filename'}), 400
-
-    filename = data['filename']
-    input_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-
-    if not os.path.exists(input_path):
-        return jsonify({'error': 'Image file not found'}), 404
-
-    try:
-        mask_filename = f"mask_{filename}"
-        mask_path = os.path.join(app.config['OUTPUT_FOLDER'], mask_filename)
-
-        success = run_segmentation(input_path, mask_path)
-
-        if success:
-            return jsonify({
-                'message': 'Segmentation completed',
-                'mask_filename': mask_filename,
-                'mask_path': mask_path.replace('\\', '/')
-            }), 200
+    @app.errorhandler(Exception)
+    def error(exc):
+        if isinstance(exc, Problem):
+            code, status = exc.code, exc.status
+        elif isinstance(exc, HTTPException):
+            code, status = exc.name.lower().replace(" ", "_"), exc.code
         else:
-            return jsonify({'error': 'Segmentation failed'}), 500
+            code, status = (
+                ("temporarily_unavailable", 503)
+                if isinstance(exc, (OSError, sqlite3.Error))
+                else ("internal_error", 500)
+            )
+            app.logger.error(
+                json.dumps(dict(request_id=g.request_id, exception=type(exc).__name__))
+            )
+        return jsonify(
+            error={"code": code, "message": code.replace("_", " ").capitalize() + "."},
+            request_id=g.request_id,
+        ), status
 
-    except Exception as e:
-        return jsonify({
-            'error': 'Segmentation error',
-            'details': str(e)
-        }), 500
+    def owner(conn, job):
+        auth = request.headers.get("Authorization", "")
+        row = store.owner(conn, job, auth[7:] if auth.startswith("Bearer ") else "")
+        g.authorized_job = job
+        return row
+
+    def status(conn, row):
+        kinds = [
+            r[0]
+            for r in conn.execute(
+                "SELECT kind FROM artifacts WHERE job=? AND (kind='source' OR version=?) ORDER BY kind",
+                (row["id"], row["mask_revision"]),
+            )
+        ]
+        return dict(
+            job_id=row["id"],
+            state=row["state"],
+            revision=row["revision"],
+            mask_revision=row["mask_revision"],
+            width_px=row["width"],
+            height_px=row["height"],
+            expires_at=row["expires_at"],
+            available_artifacts=kinds,
+            error_code=row["error_code"],
+            warnings=json.loads(row["warnings"]),
+            suitability="needs_review" if row["mask_revision"] else None,
+            scale_mode=(
+                "calibrated"
+                if json.loads(row["params"])["calibration"]
+                else "estimated"
+            )
+            if row["params"]
+            else None,
+        )
+
+    @app.get(prefix + "/health/live")
+    def live():
+        return jsonify(status="alive")
+
+    @app.get(prefix + "/health/ready")
+    def ready():
+        with store.connection(True) as conn:
+            worker = conn.execute("SELECT * FROM worker WHERE slot=1").fetchone()
+            busy = conn.execute(
+                "SELECT 1 FROM jobs WHERE state IN ('segment_running','geometry_running') AND deadline>?",
+                (now(),),
+            ).fetchone()
+            healthy = (
+                worker
+                and worker["model_id"] == os.getenv("FP_MODEL_ID", worker["model_id"])
+                and (worker["seen"] >= now() - 10 or busy)
+            )
+        if not healthy or shutil.disk_usage(cfg.root).free < cfg.free_bytes:
+            raise Problem("unready", 503)
+        return jsonify(status="ready")
+
+    @app.post(prefix + "/jobs")
+    def create():
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            raise Problem("origin_denied", 403)
+        if not upload_slots.acquire(False):
+            raise Problem("capacity", 503)
+        try:
+            with store.connection(True) as conn:
+                store.admit(conn, digest(request.remote_addr or "local"))
+            if (
+                set(request.files) != {"image"}
+                or len(request.files.getlist("image")) != 1
+                or request.form
+            ):
+                raise Problem("expected_one_image")
+            file = request.files["image"]
+            if file.stream.seek(0, 2) > cfg.file_bytes:
+                raise Problem("image_limit", 413)
+            file.stream.seek(0)
+            image = decode_upload(file.stream, file.filename, cfg)
+            job, token = store.create(image)
+            g.authorized_job = job
+            with store.connection() as conn:
+                result = status(conn, store.owner(conn, job, token))
+            return jsonify(**result, access_token=token), 201
+        finally:
+            upload_slots.release()
+
+    @app.get(prefix + "/jobs/<job>")
+    def get_status(job):
+        with store.connection() as conn:
+            return jsonify(status(conn, owner(conn, job)))
+
+    @app.post(prefix + "/jobs/<job>/<stage>")
+    def enqueue(job, stage):
+        if stage not in ("segment", "geometry"):
+            raise Problem("not_found", 404)
+        with store.connection(True) as conn:
+            row = owner(conn, job)
+            if request.content_length is None or request.content_length > 8192:
+                raise Problem("body_limit", 413)
+            body = request.get_json()
+            params = None
+            if stage == "geometry":
+                if (
+                    not isinstance(body, dict)
+                    or set(body) - {"calibration", "review_confirmed", "mask_revision"}
+                    or body.get("review_confirmed") is not True
+                ):
+                    raise Problem("review_required")
+                if (
+                    type(body.get("mask_revision")) is not int
+                    or body["mask_revision"] != row["mask_revision"]
+                ):
+                    raise Problem("revision_conflict", 409)
+                value = body.get("calibration")
+                calibration(value, row["width"], row["height"])
+                params = json.dumps(
+                    dict(calibration=value, mask_revision=row["mask_revision"]),
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            elif body != {}:
+                raise Problem("invalid_command")
+            expected = "uploaded" if stage == "segment" else "review"
+            if row["state"] == expected:
+                conn.execute(
+                    "UPDATE jobs SET state=?, revision=revision+1, params=? WHERE id=?",
+                    (stage + "_queued", params, job),
+                )
+            elif (
+                row["state"] in (stage + "_queued", stage + "_running")
+                and row["params"] == params
+            ):
+                pass
+            elif (
+                stage == "geometry"
+                and row["state"] == "completed"
+                and row["params"] == params
+            ) or (
+                stage == "segment"
+                and row["state"]
+                in ("review", "geometry_queued", "geometry_running", "completed")
+            ):
+                return jsonify(status(conn, row))
+            else:
+                raise Problem("state_conflict", 409)
+            return jsonify(status(conn, owner(conn, job))), 202
+
+    @app.get(prefix + "/jobs/<job>/artifacts/<kind>")
+    def artifact(job, kind):
+        with store.connection(True) as conn:
+            row = owner(conn, job)
+            if kind not in allowed:
+                raise Problem("not_found", 404)
+            path = store.path(conn, row, kind)
+            return send_file(
+                path,
+                mimetype=allowed[kind],
+                download_name=(
+                    "floorplan." + kind if kind in ("glb", "obj") else kind + ".png"
+                ),
+                conditional=False,
+                etag=False,
+            )
+
+    @app.put(prefix + "/jobs/<job>/mask")
+    def edit(job):
+        with store.connection() as conn:
+            row = owner(conn, job)
+        if row["state"] != "review" or request.headers.get("If-Match") != str(
+            row["mask_revision"]
+        ):
+            raise Problem("revision_conflict", 409)
+        if request.mimetype != "image/png":
+            raise Problem("unsupported_format", 415)
+        if row["mask_revision"] >= 32:
+            raise Problem("edit_limit", 429)
+        if shutil.disk_usage(cfg.root).free < cfg.free_bytes:
+            raise Problem("storage_capacity", 503)
+        import io
+
+        try:
+            labels = read_mask(
+                io.BytesIO(request.get_data()), (row["width"], row["height"])
+            )
+        except (ValueError, OSError):
+            raise Problem("invalid_mask_format", 422) from None
+        if not labels.any():
+            raise Problem("unusable_plan", 422)
+        version = row["mask_revision"] + 1
+        with store.connection(True) as conn:
+            current = owner(conn, job)
+            if current["state"] != "review" or current["mask_revision"] != version - 1:
+                raise Problem("revision_conflict", 409)
+            files = [
+                store.save(job, k, version, lambda f: img.save(f, "PNG"))
+                for k, img in zip(("labels", "preview"), render_labels(labels))
+            ]
+            store.register(conn, files)
+            conn.execute(
+                "UPDATE jobs SET revision=revision+1,mask_revision=? WHERE id=?",
+                (version, job),
+            )
+            return jsonify(status(conn, owner(conn, job)))
+
+    return app
 
 
-# -----------------------------------------------------
-# 3D Model Generation API
-# -----------------------------------------------------
-@app.route('/api/generate3d', methods=['POST'])
-def generate_3d_model():
-    data = request.get_json()
-
-    if not data or 'mask_filename' not in data:
-        return jsonify({'error': 'Missing mask_filename'}), 400
-
-    mask_filename = data['mask_filename']
-    mask_path = os.path.join(app.config['OUTPUT_FOLDER'], mask_filename)
-
-    if not os.path.exists(mask_path):
-        return jsonify({'error': 'Mask file not found'}), 404
-
-    try:
-        obj_filename = mask_filename.replace('mask_', '').rsplit('.', 1)[0] + '.obj'
-        obj_path = os.path.join(app.config['OUTPUT_FOLDER'], obj_filename)
-
-        success = generate_obj_from_mask(mask_path, obj_path)
-
-        if success:
-            return jsonify({
-                'message': '3D model generated',
-                'obj_filename': obj_filename,
-                'obj_path': obj_path.replace('\\', '/')
-            }), 200
-        else:
-            return jsonify({'error': 'OBJ generation failed'}), 500
-
-    except Exception as e:
-        return jsonify({
-            'error': '3D generation error',
-            'details': str(e)
-        }), 500
-
-
-# -----------------------------------------------------
-# File Download
-# -----------------------------------------------------
-@app.route('/api/download/<filename>', methods=['GET'])
-def download_file(filename):
-    filepath = os.path.join(app.config['OUTPUT_FOLDER'], filename)
-
-    if not os.path.exists(filepath):
-        return jsonify({'error': 'File not found'}), 404
-
-    return send_file(filepath, as_attachment=True, download_name=filename)
-
-
-# -----------------------------------------------------
-# Main
-# -----------------------------------------------------
-if __name__ == '__main__':
-    print("\n==============================")
-    print(" Starting Flask server...")
-    print(" URL: http://localhost:5000")
-    print(" Ready to process floor plans!")
-    print("==============================\n")
-
-    app.run(debug=True, host='0.0.0.0', port=5000)
+if __name__ == "__main__":
+    create_app().run(host="127.0.0.1", debug=False)

@@ -1,15 +1,12 @@
 import type React from "react"
 import type { Metadata, Viewport } from "next"
-import { Inter, Geist_Mono } from "next/font/google"
 import "./globals.css"
 
-const inter = Inter({ subsets: ["latin"], variable: "--font-inter" })
-const geistMono = Geist_Mono({ subsets: ["latin"], variable: "--font-geist-mono" })
 
 export const metadata: Metadata = {
   title: "FloorPlan3D | AI-Powered Floor Plan to 3D Converter",
   description:
-    "Transform your 2D floor plans into detailed 3D models instantly using advanced AI segmentation. Perfect for architects, designers, and real estate professionals.",
+    "Transform your 2D floor plans into detailed 3D models through a reviewable segmentation workflow using advanced AI segmentation. Perfect for architects, designers, and real estate professionals.",
   keywords: ["floor plan", "3D model", "architecture", "AI", "segmentation", "OBJ export"],
     generator: 'v0.app'
 }
@@ -30,7 +27,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <body className={`${inter.variable} ${geistMono.variable} font-sans antialiased`}>
+      <body className="font-sans antialiased">
         {/* Script to prevent flash of wrong theme */}
         <script
           dangerouslySetInnerHTML={{
