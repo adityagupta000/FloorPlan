@@ -1,4 +1,5 @@
 import io
+import json
 import tempfile
 import unittest
 import trimesh
@@ -16,10 +17,14 @@ from backend.images import read_mask, Problem
 from backend.maintenance import snapshot, cleanup
 from backend.obj_generator import (
     build_scene,
+    build_scene_from_shapes,
     export_scene,
     fit_boundaries,
     footprints,
     host_ends,
+    hosted_openings,
+    hosted_openings_from_shapes,
+    normalize_vertical_inputs,
     opening_to_wall_faces,
     polygons,
 )
@@ -60,6 +65,66 @@ def opening_plan_dimensions(opening, scale):
     return (along.max() - along.min()) * scale, (
         across.max() - across.min()
     ) * scale
+
+
+def dimensioned_window_fixture():
+    horizontal_window = box(26, 18, 38, 22)
+    door = box(60, 18, 68, 22)
+    horizontal_wall = box(10, 14, 95, 26).difference(
+        unary_union([horizontal_window, door])
+    )
+    axis = np.array([2.0, 1.0]) / np.sqrt(5.0)
+    normal = np.array([-axis[1], axis[0]])
+    start = np.array([100.0, 44.0])
+    end = start + axis * 75.0
+    wall = Polygon(
+        [
+            start - normal * 2,
+            end - normal * 2,
+            end + normal * 2,
+            start + normal * 2,
+        ]
+    )
+    window_start = start + axis * 25
+    window_end = window_start + axis * 12
+    window = Polygon(
+        [
+            window_start - normal * 2,
+            window_end - normal * 2,
+            window_end + normal * 2,
+            window_start + normal * 2,
+        ]
+    )
+    diagonal_wall = wall.difference(window)
+    windows = unary_union([horizontal_window, window])
+    walls = unary_union([horizontal_wall, diagonal_wall])
+    floor = box(0, 0, 5, 5)
+    shapes = {1: walls, 2: door, 3: windows, 4: floor}
+    return shapes, (np.array([1.0, 0.0]), axis)
+
+
+def imported_colored_vertices(data, fmt, color, center, radius):
+    imported = trimesh.load(
+        io.BytesIO(data), file_type=fmt, force="scene", process=False
+    )
+    selected = []
+    for mesh in imported.geometry.values():
+        face_colors = np.asarray(mesh.visual.face_colors)
+        if face_colors.ndim == 1:
+            face_colors = np.broadcast_to(face_colors, (len(mesh.faces), 4))
+        matches = np.all(face_colors[:, :3] == color, axis=1)
+        triangles = np.asarray(mesh.vertices)[np.asarray(mesh.faces)[matches]]
+        if not len(triangles):
+            continue
+        midpoints = triangles[:, :, (0, 2)].mean(axis=1)
+        selected.extend(
+            triangle
+            for triangle, midpoint in zip(triangles, midpoints)
+            if np.linalg.norm(midpoint - center) <= radius
+        )
+    if not selected:
+        raise AssertionError(f"No matching {fmt} geometry near {center}")
+    return np.asarray(selected).reshape(-1, 3)
 
 
 def imported_floor_wall_seam_mismatch(data, fmt, expected_seam, scale):
@@ -619,6 +684,23 @@ class Pipeline(unittest.TestCase):
         original_door_length, _ = opening_plan_dimensions(original_door, 0.05)
         opening_scene, opening_warnings = build_scene(openings, 0.05)
         self.assertEqual(opening_warnings, [])
+        default_wall_meshes = [
+            mesh for name, mesh in opening_scene.geometry.items()
+            if name.startswith("wall_")
+        ]
+        default_window_meshes = [
+            mesh for name, mesh in opening_scene.geometry.items()
+            if name.startswith("window_")
+        ]
+        self.assertAlmostEqual(
+            max(mesh.bounds[1, 1] for mesh in default_wall_meshes), 2.50
+        )
+        self.assertAlmostEqual(
+            min(mesh.bounds[0, 1] for mesh in default_window_meshes), 0.85
+        )
+        self.assertAlmostEqual(
+            max(mesh.bounds[1, 1] for mesh in default_window_meshes), 2.05
+        )
         print(
             "BASELINE valid-openings:",
             "window_width_m=", window_length,
@@ -860,6 +942,323 @@ class Pipeline(unittest.TestCase):
                         for corner in expected_corners:
                             mismatch = np.linalg.norm(level_vertices - corner, axis=1).min()
                             self.assertLessEqual(mismatch, 0.0001)
+
+    def test_vertical_dimensions_and_opening_widths_survive_reimport(self):
+        shapes, axes = dimensioned_window_fixture()
+        openings = hosted_openings_from_shapes(shapes, 7)
+        windows = [opening for opening in openings if opening["kind"] == "window"]
+        doors = [opening for opening in openings if opening["kind"] == "door"]
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(len(doors), 1)
+        self.assertAlmostEqual(windows[0]["width_px"], 12.0, delta=0.1)
+        self.assertAlmostEqual(windows[0]["width_px"] * 0.1, 1.2, delta=0.0001)
+
+        fitted_windows = sorted(
+            polygons(shapes[3]),
+            key=lambda part: (part.centroid.y, part.centroid.x, part.wkb),
+        )
+        specifications = (
+            (windows[0], fitted_windows[0], axes[0], 0.60, 1.80),
+            (windows[1], fitted_windows[1], axes[1], 0.90, 1.80),
+        )
+        overrides = {
+            windows[0]["opening_id"]: {
+                "window_sill_height": 0.60,
+                "window_head_height": 1.80,
+            },
+            windows[1]["opening_id"]: {
+                "window_sill_height": 0.90,
+                "window_head_height": 1.80,
+            },
+            doors[0]["opening_id"]: {"door_head_height": 1.90},
+        }
+        scene, warnings = build_scene_from_shapes(
+            shapes,
+            0.1,
+            dimensions={"wall_height": 3.2},
+            opening_overrides=overrides,
+            mask_revision=7,
+        )
+        self.assertEqual(warnings, [])
+
+        for fmt in ("glb", "obj"):
+            imported = export_scene(scene, fmt)
+            for opening, shape, axis, sill, head in specifications:
+                center = np.asarray(shape.centroid.coords[0]) * 0.1
+                vertices = imported_colored_vertices(
+                    imported, fmt, [60, 143, 172], center, 1.0
+                )
+                along = vertices[:, 0] * axis[0] + vertices[:, 2] * axis[1]
+                width = float(np.ptp(along))
+                levels = np.unique(np.round(vertices[:, 1], 6))
+                self.assertEqual(len(levels), 4, (fmt, levels))
+                self.assertAlmostEqual(
+                    width, opening["width_px"] * 0.1, delta=0.0001
+                )
+                self.assertAlmostEqual(levels[0], sill, delta=0.0001)
+                self.assertAlmostEqual(levels[1], sill + 0.035, delta=0.0001)
+                self.assertAlmostEqual(levels[2], head - 0.035, delta=0.0001)
+                self.assertAlmostEqual(levels[3], head, delta=0.0001)
+                self.assertAlmostEqual(levels[3] - levels[0], head - sill, delta=0.0001)
+                self.assertAlmostEqual(
+                    levels[2] - levels[1], head - sill - 0.07, delta=0.0001
+                )
+                print(
+                    "ELEVATION reimport:",
+                    f"format={fmt}",
+                    f"kind=window",
+                    f"width_m={width:.6f}",
+                    f"structural_height_m={levels[3] - levels[0]:.6f}",
+                    f"clear_height_m={levels[2] - levels[1]:.6f}",
+                )
+
+        taller_scene, _ = build_scene_from_shapes(
+            shapes,
+            0.1,
+            dimensions={"wall_height": 4.0},
+            opening_overrides=overrides,
+            mask_revision=7,
+        )
+        for fmt in ("glb", "obj"):
+            before = export_scene(scene, fmt)
+            after = export_scene(taller_scene, fmt)
+            opening, shape, _, sill, head = specifications[0]
+            center = np.asarray(shape.centroid.coords[0]) * 0.1
+            before_vertices = imported_colored_vertices(
+                before, fmt, [60, 143, 172], center, 1.0
+            )
+            after_vertices = imported_colored_vertices(
+                after, fmt, [60, 143, 172], center, 1.0
+            )
+            self.assertTrue(
+                np.allclose(
+                    np.sort(np.unique(np.round(before_vertices[:, 1], 6))),
+                    np.sort(np.unique(np.round(after_vertices[:, 1], 6))),
+                    atol=0.0001,
+                    rtol=0,
+                )
+            )
+            all_meshes = trimesh.load(
+                io.BytesIO(after), file_type=fmt, force="scene", process=False
+            )
+            wall_vertices = np.vstack(
+                [
+                    mesh.vertices[
+                        np.all(
+                            np.asarray(mesh.visual.vertex_colors)[:, :3]
+                            == [112, 117, 120],
+                            axis=1,
+                        )
+                    ]
+                    for mesh in all_meshes.geometry.values()
+                    if len(mesh.vertices)
+                ]
+            )
+            self.assertAlmostEqual(float(wall_vertices[:, 1].max()), 4.0, delta=0.0001)
+            self.assertGreater(4.0 - head, 0)
+            self.assertAlmostEqual(opening["width_px"] * 0.1, 1.2, delta=0.0001)
+
+    def test_opening_overrides_are_revision_scoped_and_validated(self):
+        url, headers = self.segment()
+        response = self.client.get(url + "/openings", headers=headers)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["mask_revision"], 1)
+        openings = response.json["openings"]
+        window = next(item for item in openings if item["kind"] == "window")
+        door = next(item for item in openings if item["kind"] == "door")
+
+        def command(revision, **extra):
+            return dict(
+                review_confirmed=True,
+                mask_revision=revision,
+                calibration=None,
+                **extra,
+            )
+
+        invalid = (
+            (dict(dimensions={"wall_height": 1.5}), 422),
+            (
+                dict(
+                    dimensions={
+                        "window_sill_height": 1.8,
+                        "window_head_height": 1.8,
+                    }
+                ),
+                422,
+            ),
+            (dict(dimensions={"wall_height": float("nan")}), 422),
+            (
+                dict(
+                    dimensions={
+                        "window_sill_height": 0.85,
+                        "window_head_height": 0.90,
+                    }
+                ),
+                422,
+            ),
+            (
+                dict(
+                    vertical_unit="cm",
+                    dimensions={"wall_height": 300},
+                    opening_overrides=[
+                        {
+                            "opening_id": "r0-window-stale",
+                            "dimensions": {"window_head_height": 180},
+                        }
+                    ],
+                ),
+                409,
+            ),
+            (
+                dict(
+                    vertical_unit="m",
+                    opening_overrides=[
+                        {
+                            "opening_id": "r1-window-unknown",
+                            "dimensions": {"window_head_height": 1.8},
+                        }
+                    ],
+                ),
+                422,
+            ),
+            (
+                dict(
+                    vertical_unit="m",
+                    opening_overrides=[
+                        {
+                            "opening_id": door["opening_id"],
+                            "dimensions": {"window_head_height": 1.8},
+                        }
+                    ],
+                ),
+                422,
+            ),
+        )
+        for extra, expected in invalid:
+            result = self.client.post(
+                url + "/geometry",
+                headers=headers,
+                json=command(1, **extra),
+            )
+            self.assertEqual(result.status_code, expected, result.json)
+
+        with self.client.get(url + "/artifacts/labels", headers=headers) as labels:
+            updated = self.client.put(
+                url + "/mask",
+                headers={**headers, "If-Match": "1"},
+                data=labels.data,
+                content_type="image/png",
+            )
+        self.assertEqual(updated.status_code, 200, updated.json)
+        changed_openings = self.client.get(url + "/openings", headers=headers)
+        self.assertEqual(changed_openings.status_code, 200)
+        self.assertEqual(changed_openings.json["mask_revision"], 2)
+        new_window = next(
+            item
+            for item in changed_openings.json["openings"]
+            if item["kind"] == "window"
+        )
+        self.assertNotEqual(window["opening_id"], new_window["opening_id"])
+
+        stale = self.client.post(
+            url + "/geometry",
+            headers=headers,
+            json=command(
+                2,
+                vertical_unit="cm",
+                opening_overrides=[
+                    {
+                        "opening_id": window["opening_id"],
+                        "dimensions": {
+                            "window_sill_height": 60,
+                            "window_head_height": 180,
+                        },
+                    }
+                ],
+            ),
+        )
+        self.assertEqual(stale.status_code, 409, stale.json)
+
+        accepted = self.client.post(
+            url + "/geometry",
+            headers=headers,
+            json=command(
+                2,
+                vertical_unit="cm",
+                dimensions={"wall_height": 320},
+                opening_overrides=[
+                    {
+                        "opening_id": new_window["opening_id"],
+                        "dimensions": {
+                            "window_sill_height": 60,
+                            "window_head_height": 180,
+                        },
+                    },
+                    {
+                        "opening_id": next(
+                            item
+                            for item in changed_openings.json["openings"]
+                            if item["kind"] == "door"
+                        )["opening_id"],
+                        "dimensions": {"door_head_height": 210},
+                    },
+                ],
+            ),
+        )
+        self.assertEqual(accepted.status_code, 202, accepted.json)
+        queued = self.store.claim(self.predictor.identity)
+        self.assertIsNotNone(queued)
+        process(self.store, queued, self.predictor)
+        completed = self.client.get(url, headers=headers).json
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(
+            completed["vertical_dimensions"],
+            {
+                "wall_height": 3.2,
+                "door_head_height": 2.05,
+                "window_sill_height": 0.85,
+                "window_head_height": 2.05,
+            },
+        )
+        self.assertEqual(len(completed["opening_overrides"]), 2)
+        with self.store.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE id=?", (url.rsplit("/", 1)[-1],)
+            ).fetchone()
+        params = json.loads(row["params"])
+        self.assertEqual(params["vertical_dimensions"], {"wall_height": 3.2})
+        self.assertEqual(
+            params["opening_overrides"][new_window["opening_id"]],
+            {"window_head_height": 1.8, "window_sill_height": 0.6},
+        )
+        self.assertEqual(
+            params["opening_overrides"][
+                next(
+                    item
+                    for item in changed_openings.json["openings"]
+                    if item["kind"] == "door"
+                )["opening_id"]
+            ],
+            {"door_head_height": 2.1},
+        )
+        with self.store.connection() as conn:
+            mask_path = self.store.path(conn, row, "labels")
+        window_shape = polygons(fit_boundaries(read_mask(mask_path))[3])[0]
+        scale = calibration(None, row["width"], row["height"])
+        center = np.asarray(window_shape.centroid.coords[0]) * scale
+        for fmt in ("glb", "obj"):
+            with self.client.get(
+                url + "/artifacts/" + fmt, headers=headers
+            ) as artifact:
+                self.assertEqual(artifact.status_code, 200)
+                vertices = imported_colored_vertices(
+                    artifact.data, fmt, [60, 143, 172], center, 1.0
+                )
+            levels = np.unique(np.round(vertices[:, 1], 6))
+            self.assertTrue(
+                np.allclose(levels, [0.6, 0.635, 1.765, 1.8], atol=0.0001, rtol=0),
+                (fmt, levels),
+            )
 
     def test_metrics_transforms_scale(self):
         m = counts(np.array([0, 1, 1, 2]), np.array([0, 1, 2, 2]))

@@ -41,7 +41,13 @@ def process(store, row, predictor):
 
             params = json.loads(row["params"])
             scale = calibration(params["calibration"], row["width"], row["height"])
-            scene, warnings = build_scene(read_mask(path), scale)
+            scene, warnings = build_scene(
+                read_mask(path),
+                scale,
+                params.get("vertical_dimensions"),
+                params.get("opening_overrides"),
+                row["mask_revision"],
+            )
             for kind in ("glb", "obj"):
                 content = export_scene(scene, kind)
                 files.append(store.save(job, kind, version, lambda f: f.write(content)))

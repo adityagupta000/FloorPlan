@@ -1,5 +1,7 @@
 """Run from repository root after npm run build, with Chromium and Python Playwright."""
 
+import io
+import json
 import os
 import shutil
 import subprocess
@@ -8,6 +10,7 @@ import threading
 import time
 import urllib.request
 import numpy as np
+import trimesh
 from PIL import Image
 from pathlib import Path
 from playwright.sync_api import sync_playwright
@@ -93,6 +96,15 @@ def main():
                 from playwright.sync_api import expect
 
                 expect(button).to_be_enabled()
+                opening_selector = page.get_by_label("Hosted opening to override")
+                first_window_option = page.locator(
+                    'select[aria-label="Hosted opening to override"] option'
+                ).filter(has_text="Window 1").first
+                first_window_id = first_window_option.get_attribute("value")
+                assert first_window_id
+                opening_selector.select_option(first_window_id)
+                page.get_by_label("Selected window sill height").fill("60")
+                page.get_by_label("Selected window head height").fill("180")
                 canvas = page.locator(".plan-view canvas")
                 canvas.scroll_into_view_if_needed()
                 page.set_viewport_size({"width": 700, "height": 500})
@@ -117,6 +129,11 @@ def main():
                 )
                 page.mouse.click(target_x, target_y)
                 page.get_by_role("button", name="Save corrections").click()
+                expect(
+                    page.get_by_text(
+                        "The mask revision changed. Per-opening overrides were cleared"
+                    )
+                ).to_be_visible()
                 expect(button).to_be_enabled()
 
                 with store.connection() as conn:
@@ -151,18 +168,69 @@ def main():
                 )
                 assert int(saved_labels[y0:y1, x0:x1].min()) == 2
                 assert int(saved_labels[y0:y1, x0:x1].max()) == 2
+                selector = page.get_by_label("Hosted opening to override")
+                updated_window_option = page.locator(
+                    'select[aria-label="Hosted opening to override"] option'
+                ).filter(has_text="Window 1").first
+                updated_window_id = updated_window_option.get_attribute("value")
+                assert updated_window_id and updated_window_id != first_window_id
+                selector.select_option(updated_window_id)
+                page.get_by_label("Vertical measurement unit").select_option("cm")
+                page.get_by_label("Wall height").fill("320")
+                page.get_by_label("Selected window sill height").fill("60")
+                page.get_by_label("Selected window head height").fill("180")
 
                 button.click()
+                params = None
+                row = None
+                for _ in range(200):
+                    with store.connection() as conn:
+                        row = conn.execute(
+                            "SELECT * FROM jobs ORDER BY created DESC LIMIT 1"
+                        ).fetchone()
+                        if row is not None and row["params"] is not None:
+                            params = json.loads(row["params"])
+                            if (
+                                row["mask_revision"] == 2
+                                and params.get("vertical_dimensions")
+                                == {"wall_height": 3.2}
+                                and params.get("opening_overrides", {}).get(
+                                    updated_window_id
+                                )
+                                == {
+                                    "window_head_height": 1.8,
+                                    "window_sill_height": 0.6,
+                                }
+                            ):
+                                break
+                    time.sleep(0.05)
+                assert row is not None
+                assert params is not None
+                assert row["mask_revision"] == 2
                 with page.expect_download() as download:
                     page.get_by_role("button", name="Download GLB").click()
-                assert Path(download.value.path()).read_bytes()[:4] == b"glTF"
+                glb = Path(download.value.path()).read_bytes()
+                assert glb[:4] == b"glTF"
+                with page.expect_download() as download:
+                    page.get_by_role("button", name="Download OBJ").click()
+                obj = Path(download.value.path()).read_bytes()
+                assert b"v " in obj
+                for fmt, data in (("glb", glb), ("obj", obj)):
+                    imported = trimesh.load(
+                        io.BytesIO(data),
+                        file_type=fmt,
+                        force="scene",
+                        process=False,
+                    )
+                    assert imported.geometry
+                    assert np.isfinite(imported.bounds).all()
                 page.locator('[aria-label="3D model preview"][aria-busy="false"] canvas').wait_for()
                 assert not errors, errors
                 browser.close()
                 print(
                     "PASS: browser JPEG upload, segmentation, scrolled/resized brush target, "
                     f"saved revision 2 bounds {actual_bounds}, review, geometry, "
-                    "GLB download and WebGL canvas"
+                    "per-opening vertical overrides, GLB/OBJ reimport and WebGL canvas"
                 )
         finally:
             web.terminate()

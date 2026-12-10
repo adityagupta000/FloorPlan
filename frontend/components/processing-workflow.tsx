@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, api, base, endpoint, Job, Session } from "@/lib/jobs";
-import { Review, Calibration } from "./workflow/review";
+import { Review, ReviewValues } from "./workflow/review";
 import { Model3DViewer } from "./model-3d-viewer";
 import { StepIndicator } from "./workflow/step-indicator";
 export type WorkflowStep = 1 | 2 | 3 | 4;
@@ -90,7 +90,7 @@ export function ProcessingWorkflow() {
   }
   async function action(
     stage: "upload" | "segment" | "geometry",
-    cal: Calibration | null = null,
+    geometry: ReviewValues | null = null,
   ) {
     const current = generation.current;
     setBusy(true);
@@ -113,7 +113,16 @@ export function ProcessingWorkflow() {
               : {
                   mask_revision: job?.mask_revision,
                   review_confirmed: true,
-                  calibration: cal,
+                  calibration: geometry?.calibration ?? null,
+                  ...(geometry?.vertical_unit
+                    ? { vertical_unit: geometry.vertical_unit }
+                    : {}),
+                  ...(geometry?.dimensions
+                    ? { dimensions: geometry.dimensions }
+                    : {}),
+                  ...(geometry?.opening_overrides
+                    ? { opening_overrides: geometry.opening_overrides }
+                    : {}),
                 },
           ),
         });
@@ -197,13 +206,25 @@ export function ProcessingWorkflow() {
               session={session}
               update={setJob}
               busy={busy}
-              generate={(cal) => action("geometry", cal)}
+              generate={(values) => action("geometry", values)}
             />
           )}
           {completed && (
             <>
               <h2>Your model</h2>
-              <p>Plan scale: {job.scale_mode}. Heights are assumed.</p>
+              <p>
+                Plan scale: {job.scale_mode}. Vertical dimensions from finished
+                floor: wall {job.vertical_dimensions?.wall_height.toFixed(2)} m,
+                door head {job.vertical_dimensions?.door_head_height.toFixed(2)}{" "}
+                m, window sill{" "}
+                {job.vertical_dimensions?.window_sill_height.toFixed(2)} m,
+                window head{" "}
+                {job.vertical_dimensions?.window_head_height.toFixed(2)} m.
+                {Object.keys(job.opening_overrides || {}).length > 0 &&
+                  " Per-opening overrides: " +
+                    Object.keys(job.opening_overrides).length +
+                    "."}
+              </p>
               {mesh && <Model3DViewer url={mesh} />}
               <div className="controls">
                 <button onClick={() => download("glb")}>Download GLB</button>

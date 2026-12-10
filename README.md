@@ -1,6 +1,6 @@
 # FloorPlan3D
 
-A Next.js interface and Flask API turn a floor-plan image into a reviewable segmentation and downloadable GLB/OBJ. One CPU worker loads the ResNet50 U-Net with attention, processes private SQLite jobs and publishes artifacts on a local volume. Review the mask, correct pixels if needed and optionally supply a known planar distance before generating a mesh.
+A Next.js interface and Flask API turn a floor-plan image into a reviewable segmentation and downloadable GLB/OBJ. One CPU worker loads the ResNet50 U-Net with attention, processes private SQLite jobs and publishes artifacts on a local volume. Review and correct the mask, optionally calibrate a planar distance, and set wall or hosted-opening heights. Blank height inputs retain the defaults: 2.50 m wall, 2.05 m door head, 0.85 m window sill and 2.05 m window head, all measured from finished floor level.
 
 ## Run locally with your checkpoint
 

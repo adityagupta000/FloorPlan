@@ -1,7 +1,9 @@
 """Cell-edge vectorization preserves thin features, courtyard holes and disjoint floors."""
 
 import argparse
+import hashlib
 from pathlib import Path
+import re
 import numpy as np
 import trimesh
 from shapely import (
@@ -9,6 +11,7 @@ from shapely import (
     coverage_is_valid,
     coverage_simplify,
     hausdorff_distance,
+    remove_repeated_points,
     unary_union,
 )
 from shapely.geometry import LineString, Polygon
@@ -22,12 +25,21 @@ FIT_TOLERANCE_PX = 1.0
 FIT_MAX_DISPLACEMENT_PX = 1.0
 FIT_TILE_SIZE_PX = 64
 FIT_WIDTH_AGREEMENT_PX = 0.1  # The analytic diagonal raster differs by 0.058 px.
+DEFAULT_WALL_HEIGHT_M = 2.50
+DEFAULT_DOOR_HEAD_HEIGHT_M = 2.05
+DEFAULT_WINDOW_SILL_HEIGHT_M = 0.85
+DEFAULT_WINDOW_HEAD_HEIGHT_M = 2.05
+WINDOW_RAIL_HEIGHT_M = 0.035
 COLORS = {
     "wall": [112, 117, 120, 255],
     "window": [60, 143, 172, 255],
     "floor": [220, 198, 158, 255],
 }
-WALL, SILL, TOP = 2.5, 0.85, 2.05
+WALL, SILL, TOP = (
+    DEFAULT_WALL_HEIGHT_M,
+    DEFAULT_WINDOW_SILL_HEIGHT_M,
+    DEFAULT_WINDOW_HEAD_HEIGHT_M,
+)
 OPENING_CUT_OVERLAP_M = 0.00005
 
 
@@ -404,7 +416,7 @@ def host_ends(opening, walls):
     )
 
 
-def opening_to_wall_faces(opening, walls):
+def _opening_wall_face_geometry(opening, walls):
     """Extend an opening across its local host-wall thickness without changing its run."""
     coords = np.asarray(opening.minimum_rotated_rectangle.exterior.coords[:4])
     sides = np.roll(coords, -1, axis=0) - coords
@@ -508,21 +520,232 @@ def opening_to_wall_faces(opening, walls):
     # be wider than the opening run, making host_ends infer the wrong axis.
     if not fitted.is_valid or fitted.is_empty:
         raise Problem("opening_host_faces_unresolved", 422)
-    return fitted
+    return fitted, axis, u1 - u0
 
 
-def build_scene(labels, scale):
+def opening_to_wall_faces(opening, walls):
+    return _opening_wall_face_geometry(opening, walls)[0]
+
+
+def _hosted_openings(shapes, mask_revision):
+    hosted = []
+    for cls in (2, 3):
+        kind = "door" if cls == 2 else "window"
+        parts = sorted(
+            polygons(shapes[cls]),
+            key=lambda part: (
+                part.centroid.y,
+                part.centroid.x,
+                part.wkb,
+            ),
+        )
+        for opening in parts:
+            if not host_ends(opening, shapes[1]):
+                continue
+            faces, axis, width_px = _opening_wall_face_geometry(opening, shapes[1])
+            identity = hashlib.sha256(
+                kind.encode() + b":" + opening.wkb
+            ).hexdigest()[:20]
+            hosted.append(
+                dict(
+                    opening_id=f"r{mask_revision}-{kind}-{identity}",
+                    kind=kind,
+                    class_id=cls,
+                    width_px=float(width_px),
+                    axis=axis,
+                    opening=opening,
+                    wall_faces=faces,
+                )
+            )
+    return hosted
+
+
+def hosted_openings(labels, mask_revision):
+    """Return revision-scoped identifiers and fitted widths for attached openings."""
     shapes = fit_boundaries(labels, footprints(labels))
+    return hosted_openings_from_shapes(shapes, mask_revision)
+
+
+def hosted_openings_from_shapes(shapes, mask_revision):
+    return [
+        {
+            "opening_id": opening["opening_id"],
+            "kind": opening["kind"],
+            "width_px": opening["width_px"],
+        }
+        for opening in _hosted_openings(shapes, mask_revision)
+    ]
+
+
+_DIMENSION_KEYS = {
+    "wall_height",
+    "door_head_height",
+    "window_sill_height",
+    "window_head_height",
+}
+_OPENING_DIMENSION_KEYS = {
+    "door": {"door_head_height"},
+    "window": {"window_sill_height", "window_head_height"},
+}
+_VERTICAL_UNITS = {"m": 1.0, "cm": 0.01, "mm": 0.001, "ft": 0.3048}
+
+
+def _dimension_number(value, minimum):
+    if type(value) not in (int, float) or not np.isfinite(value):
+        raise Problem("invalid_vertical_dimension", 422)
+    value = float(value)
+    if not minimum <= value <= 10.0:
+        raise Problem("vertical_dimension_out_of_range", 422)
+    return value
+
+
+def resolve_vertical_dimensions(dimensions, overrides, openings):
+    if not isinstance(dimensions, dict) or set(dimensions) - _DIMENSION_KEYS:
+        raise Problem("invalid_vertical_dimensions", 422)
+    if not isinstance(overrides, dict):
+        raise Problem("invalid_opening_overrides", 422)
+    normalized = {
+        key: _dimension_number(
+            value,
+            0.1 if key == "wall_height" or key.endswith("head_height") else 0.0,
+        )
+        for key, value in dimensions.items()
+    }
+    wall_height = normalized.get("wall_height", DEFAULT_WALL_HEIGHT_M)
+    door_head = normalized.get(
+        "door_head_height", DEFAULT_DOOR_HEAD_HEIGHT_M
+    )
+    window_sill = normalized.get(
+        "window_sill_height", DEFAULT_WINDOW_SILL_HEIGHT_M
+    )
+    window_head = normalized.get(
+        "window_head_height", DEFAULT_WINDOW_HEAD_HEIGHT_M
+    )
+    if door_head > wall_height or window_head > wall_height:
+        raise Problem("opening_head_exceeds_wall", 422)
+    if (
+        window_sill >= window_head
+        or window_head - window_sill < 2 * WINDOW_RAIL_HEIGHT_M
+    ):
+        raise Problem("invalid_window_vertical_clearance", 422)
+
+    opening_by_id = {opening["opening_id"]: opening for opening in openings}
+    if set(overrides) - opening_by_id.keys():
+        raise Problem("unknown_opening_override", 422)
+    resolved_overrides = {}
+    for opening_id, values in overrides.items():
+        opening = opening_by_id[opening_id]
+        allowed = _OPENING_DIMENSION_KEYS[opening["kind"]]
+        if (
+            not isinstance(values, dict)
+            or not values
+            or set(values) - allowed
+        ):
+            raise Problem("invalid_opening_override", 422)
+        override = {
+            key: _dimension_number(
+                value,
+                0.1 if key.endswith("head_height") else 0.0,
+            )
+            for key, value in values.items()
+        }
+        door_value = override.get("door_head_height", door_head)
+        sill_value = override.get("window_sill_height", window_sill)
+        head_value = override.get("window_head_height", window_head)
+        if door_value > wall_height or head_value > wall_height:
+            raise Problem("opening_head_exceeds_wall", 422)
+        if (
+            sill_value >= head_value
+            or head_value - sill_value < 2 * WINDOW_RAIL_HEIGHT_M
+        ):
+            raise Problem("invalid_window_vertical_clearance", 422)
+        resolved_overrides[opening_id] = override
+    return dict(
+        wall_height=wall_height,
+        door_head_height=door_head,
+        window_sill_height=window_sill,
+        window_head_height=window_head,
+        opening_overrides=resolved_overrides,
+    )
+
+
+def normalize_vertical_inputs(unit, dimensions, overrides, openings, mask_revision):
+    if not isinstance(unit, str) or unit not in _VERTICAL_UNITS:
+        raise Problem("invalid_vertical_unit", 422)
+    if not isinstance(dimensions, dict) or set(dimensions) - _DIMENSION_KEYS:
+        raise Problem("invalid_vertical_dimensions", 422)
+    if not isinstance(overrides, list) or len(overrides) > len(openings):
+        raise Problem("invalid_opening_overrides", 422)
+    factor = _VERTICAL_UNITS[unit]
+
+    def convert(values, allowed):
+        if not isinstance(values, dict) or set(values) - allowed:
+            raise Problem("invalid_vertical_dimensions", 422)
+        result = {}
+        for key, value in values.items():
+            if type(value) not in (int, float) or not np.isfinite(value):
+                raise Problem("invalid_vertical_dimension", 422)
+            result[key] = float(value) * factor
+        return result
+
+    normalized_dimensions = convert(dimensions, _DIMENSION_KEYS)
+    opening_by_id = {opening["opening_id"]: opening for opening in openings}
+    normalized_overrides = {}
+    for entry in overrides:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"opening_id", "dimensions"}
+            or not isinstance(entry["opening_id"], str)
+        ):
+            raise Problem("invalid_opening_override", 422)
+        opening_id = entry["opening_id"]
+        if opening_id in normalized_overrides:
+            raise Problem("duplicate_opening_override", 422)
+        if opening_id not in opening_by_id:
+            match = re.match(r"^r([0-9]+)-", opening_id)
+            if match and int(match.group(1)) != mask_revision:
+                raise Problem("stale_opening_override", 409)
+            raise Problem("unknown_opening_override", 422)
+        kind = opening_by_id[opening_id]["kind"]
+        values = convert(entry["dimensions"], _OPENING_DIMENSION_KEYS[kind])
+        normalized_overrides[opening_id] = values
+
+    resolve_vertical_dimensions(
+        normalized_dimensions, normalized_overrides, openings
+    )
+    return normalized_dimensions, normalized_overrides
+
+
+def build_scene(labels, scale, dimensions=None, opening_overrides=None, mask_revision=1):
+    shapes = fit_boundaries(labels, footprints(labels))
+    return build_scene_from_shapes(
+        shapes, scale, dimensions, opening_overrides, mask_revision
+    )
+
+
+def build_scene_from_shapes(
+    shapes, scale, dimensions=None, opening_overrides=None, mask_revision=1
+):
     scene, warnings = trimesh.Scene(), set()
     faces = 0
-    openings_by_class = {cls: [] for cls in (2, 3)}
+    openings = _hosted_openings(shapes, mask_revision)
+    dimensions = resolve_vertical_dimensions(
+        dimensions or {}, opening_overrides or {}, openings
+    )
 
     def add(shape, base, top, role):
         nonlocal faces
+        if top < base:
+            raise Problem("invalid_vertical_dimension", 422)
+        if top == base:
+            return
         for part in polygons(shape):
             if len(scene.geometry) >= MAX_PARTS or len(part.exterior.coords) > MAX_RUNS:
                 raise Problem("geometry_limit", 422)
             part = part.simplify(0, preserve_topology=True)
+            part = remove_repeated_points(part, tolerance=1e-12)
+            if not part.is_valid:
+                raise Problem("invalid_geometry", 422)
             mesh = trimesh.creation.extrude_polygon(
                 part, height=top - base, engine="earcut"
             )
@@ -542,23 +765,14 @@ def build_scene(labels, scale):
             name = f"{role}_{len(scene.geometry)}"
             scene.add_geometry(mesh, node_name=name, geom_name=name)
 
+    opening_count = 0
     for cls in (2, 3):
-        openings = polygons(shapes[cls])
-        if len(openings) > MAX_PARTS:
+        opening_count += len(polygons(shapes[cls]))
+        if opening_count > MAX_PARTS:
             raise Problem("geometry_limit", 422)
-        for opening in openings:
-            if not host_ends(opening, shapes[1]):
-                warnings.add("unattached_opening")
-                continue
-            openings_by_class[cls].append(
-                opening_to_wall_faces(opening, shapes[1])
-            )
-
-    fitted_openings = [
-        opening
-        for openings in openings_by_class.values()
-        for opening in openings
-    ]
+    if len(openings) < opening_count:
+        warnings.add("unattached_opening")
+    fitted_openings = [opening["wall_faces"] for opening in openings]
     wall_shape = (
         shapes[1].difference(
             unary_union(
@@ -580,16 +794,40 @@ def build_scene(labels, scale):
         raise Problem("overlapping_openings", 422)
 
     add(shapes[4], -0.03, 0, "floor")
-    add(wall_shape, 0, WALL, "wall")
+    add(wall_shape, 0, dimensions["wall_height"], "wall")
     if shapes[4].is_empty:
         warnings.add("floor_missing")
-    for cls in (2, 3):
-        for opening in openings_by_class[cls]:
-            add(opening, TOP, WALL, "wall")
-            if cls == 3:
-                add(opening, 0, SILL, "wall")
-                add(opening, SILL, SILL + 0.035, "window")
-                add(opening, TOP - 0.035, TOP, "window")
+    for opening in openings:
+        per_opening = dimensions["opening_overrides"].get(
+            opening["opening_id"], {}
+        )
+        wall_faces = opening["wall_faces"]
+        if opening["kind"] == "door":
+            head = per_opening.get(
+                "door_head_height", dimensions["door_head_height"]
+            )
+            add(wall_faces, head, dimensions["wall_height"], "wall")
+        else:
+            sill = per_opening.get(
+                "window_sill_height", dimensions["window_sill_height"]
+            )
+            head = per_opening.get(
+                "window_head_height", dimensions["window_head_height"]
+            )
+            add(wall_faces, 0, sill, "wall")
+            add(
+                wall_faces,
+                sill,
+                sill + WINDOW_RAIL_HEIGHT_M,
+                "window",
+            )
+            add(
+                wall_faces,
+                head - WINDOW_RAIL_HEIGHT_M,
+                head,
+                "window",
+            )
+            add(wall_faces, head, dimensions["wall_height"], "wall")
     if not scene.geometry:
         raise Problem("insufficient_geometry", 422)
     return scene, sorted(warnings)
