@@ -76,7 +76,14 @@ def main():
                 )
                 page = browser.new_page()
                 errors = []
+                opening_requests = []
                 page.on("pageerror", lambda exc: errors.append(str(exc)))
+                page.on(
+                    "request",
+                    lambda req: opening_requests.append(req.url)
+                    if req.url.endswith("/openings")
+                    else None,
+                )
                 page.goto(url)
                 page.get_by_label("Floor plan image").set_input_files(
                     dict(
@@ -100,6 +107,7 @@ def main():
                 expect(
                     page.get_by_text("Fitted outline from saved mask revision 1")
                 ).to_be_visible()
+                assert len(opening_requests) == 1, opening_requests
                 assert page.evaluate(
                     "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
                 )
@@ -147,6 +155,7 @@ def main():
                 expect(
                     page.get_by_text("Fitted outline from saved mask revision 2")
                 ).to_be_visible()
+                assert len(opening_requests) == 2, opening_requests
 
                 with store.connection() as conn:
                     row = conn.execute(
@@ -239,9 +248,15 @@ def main():
                 page.get_by_role("button", name="Top-down").click()
                 page.get_by_role("button", name="Opening front").click()
                 if page.get_by_label("Opening for front view").count():
-                    page.get_by_label("Opening for front view").first.select_option(
-                        index=0
-                    )
+                    front_selector = page.get_by_label("Opening for front view")
+                    window_option = page.locator(
+                        'select[aria-label="Opening for front view"] option'
+                    ).filter(has_text="window").first
+                    window_id = window_option.get_attribute("value")
+                    assert window_id
+                    front_selector.select_option(window_id)
+                assert len(opening_requests) == 2, opening_requests
+                page.set_viewport_size({"width": 390, "height": 844})
                 preview_canvas = page.locator(
                     '[aria-label="3D model preview"][aria-busy="false"] canvas'
                 )

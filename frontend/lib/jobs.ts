@@ -25,8 +25,14 @@ export type HostedOpening = {
   opening_id: string;
   kind: "door" | "window";
   width_px: number;
+  depth_px: number;
   axis: [number, number];
   center: [number, number];
+};
+export type OpeningCache = {
+  job_id: string;
+  mask_revision: number;
+  openings: HostedOpening[];
 };
 export type DetachedOpening = {
   opening_id: string;

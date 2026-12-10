@@ -117,6 +117,7 @@ export function Model3DViewer({
         const center = box.getCenter(new THREE.Vector3());
         const size = box.getSize(new THREE.Vector3());
         const radius = Math.max(size.length(), 0.001);
+        let cameraTarget = center;
 
         controls.dispose();
         let nextCamera:
@@ -139,7 +140,43 @@ export function Model3DViewer({
           nextCamera.lookAt(center);
         } else if (view === "front") {
           const aspect = node.clientWidth / Math.max(node.clientHeight, 1);
-          const half = radius * 0.58;
+          let half = radius * 0.58;
+          const selected = openings.find(
+            (opening) => opening.opening_id === selectedOpening,
+          );
+          const scale =
+            job.scale_m_per_px ??
+            5.12 / Math.max(job.width_px, job.height_px);
+          let openingCenter = center;
+          if (selected) {
+            const dimensions = job.vertical_dimensions;
+            const overrides = job.opening_overrides[selected.opening_id] || {};
+            const bottom =
+              selected.kind === "window"
+                ? (overrides.window_sill_height ??
+                  dimensions?.window_sill_height ??
+                  0.85)
+                : 0;
+            const top =
+              selected.kind === "door"
+                ? (overrides.door_head_height ??
+                  dimensions?.door_head_height ??
+                  2.05)
+                : (overrides.window_head_height ??
+                  dimensions?.window_head_height ??
+                  2.05);
+            const openingWidth = selected.width_px * scale;
+            const openingHeight = top - bottom;
+            half =
+              Math.max(openingHeight, openingWidth / Math.max(aspect, 0.01)) *
+              0.7;
+            openingCenter = new THREE.Vector3(
+              selected.center[0] * scale,
+              (bottom + top) / 2,
+              selected.center[1] * scale,
+            );
+          }
+          cameraTarget = openingCenter;
           nextCamera = new THREE.OrthographicCamera(
             -half * aspect,
             half * aspect,
@@ -148,19 +185,6 @@ export function Model3DViewer({
             radius / 1000,
             radius * 20,
           );
-          const selected = openings.find(
-            (opening) => opening.opening_id === selectedOpening,
-          );
-          let openingCenter = center;
-          if (selected) {
-            const x =
-              box.min.x +
-              ((selected.center[0] + 0.5) / job.width_px) * size.x;
-            const z =
-              box.min.z +
-              ((selected.center[1] + 0.5) / job.height_px) * size.z;
-            openingCenter = new THREE.Vector3(x, center.y, z);
-          }
           const tangent = selected
             ? new THREE.Vector3(
                 selected.axis[0],
@@ -173,9 +197,35 @@ export function Model3DViewer({
             0,
             tangent.x,
           ).normalize();
+          const wallDepth = selected ? selected.depth_px * scale : 0;
+          if (selected) {
+            const projections = [
+              box.min.x * normal.x + box.min.z * normal.z,
+              box.min.x * normal.x + box.max.z * normal.z,
+              box.max.x * normal.x + box.min.z * normal.z,
+              box.max.x * normal.x + box.max.z * normal.z,
+            ];
+            const centerProjection =
+              openingCenter.x * normal.x + openingCenter.z * normal.z;
+            if (
+              centerProjection - Math.min(...projections) <=
+              Math.max(...projections) - centerProjection
+            ) {
+              normal.negate();
+            }
+          }
+          const cameraOffset = selected ? Math.max(wallDepth * 0.25, 0.05) : 0;
+          const cameraDistance = selected
+            ? wallDepth / 2 + cameraOffset
+            : radius * 1.5;
+          const cameraFar = selected
+            ? cameraOffset + wallDepth + 0.01
+            : radius * 20;
           nextCamera.position
             .copy(openingCenter)
-            .add(normal.multiplyScalar(radius * 1.5));
+            .add(normal.multiplyScalar(cameraDistance));
+          nextCamera.far = cameraFar;
+          nextCamera.updateProjectionMatrix();
           nextCamera.up.set(0, 1, 0);
           nextCamera.lookAt(openingCenter);
           controls = new OrbitControls(nextCamera, renderer.domElement);
@@ -200,27 +250,7 @@ export function Model3DViewer({
         }
         controls.enableDamping = true;
         controls.screenSpacePanning = true;
-        controls.target.copy(
-          view === "front"
-            ? (camera.position.clone().multiplyScalar(0) as THREE.Vector3)
-            : center,
-        );
-        if (view === "front") {
-          const selected = openings.find(
-            (opening) => opening.opening_id === selectedOpening,
-          );
-          let openingCenter = center;
-          if (selected) {
-            const x =
-              box.min.x +
-              ((selected.center[0] + 0.5) / job.width_px) * size.x;
-            const z =
-              box.min.z +
-              ((selected.center[1] + 0.5) / job.height_px) * size.z;
-            openingCenter = new THREE.Vector3(x, center.y, z);
-          }
-          controls.target.copy(openingCenter);
-        }
+        controls.target.copy(cameraTarget);
         controls.update();
         node.setAttribute("aria-busy", "false");
       },

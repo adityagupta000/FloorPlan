@@ -7,6 +7,7 @@ import {
   endpoint,
   HostedOpening,
   Job,
+  OpeningCache,
   Session,
 } from "@/lib/jobs";
 import { Review, ReviewValues } from "./workflow/review";
@@ -21,7 +22,8 @@ export function ProcessingWorkflow() {
     [busy, setBusy] = useState(false),
     [mesh, setMesh] = useState(""),
     [source, setSource] = useState(""),
-    [openings, setOpenings] = useState<HostedOpening[]>([]);
+    [openings, setOpenings] = useState<HostedOpening[]>([]),
+    [openingCache, setOpeningCache] = useState<OpeningCache | null>(null);
   const generation = useRef(0);
   const pending = Boolean(job && /_(queued|running)$/.test(job.state));
   useEffect(() => {
@@ -87,9 +89,17 @@ export function ProcessingWorkflow() {
       if (url) URL.revokeObjectURL(url);
     };
   }, [session, completed]);
+  const maskRevision = job?.mask_revision;
   useEffect(() => {
-    if (!session || !completed) {
+    if (!session || !job || !completed || maskRevision == null) {
       setOpenings([]);
+      return;
+    }
+    if (
+      openingCache?.job_id === session.id &&
+      openingCache.mask_revision === maskRevision
+    ) {
+      setOpenings(openingCache.openings);
       return;
     }
     const abort = new AbortController();
@@ -101,13 +111,22 @@ export function ProcessingWorkflow() {
         }>,
       )
       .then((data) => {
-        if (!abort.signal.aborted) setOpenings(data.openings);
+        if (data.mask_revision !== maskRevision)
+          throw new Error("Opening list belongs to a different mask revision");
+        if (!abort.signal.aborted) {
+          setOpenings(data.openings);
+          setOpeningCache({
+            job_id: session.id,
+            mask_revision: data.mask_revision,
+            openings: data.openings,
+          });
+        }
       })
       .catch((e) => {
         if (!abort.signal.aborted) setError((e as Error).message);
       });
     return () => abort.abort();
-  }, [session, completed]);
+  }, [session, completed, maskRevision, openingCache]);
   function reset() {
     generation.current++;
     setSession(null);
@@ -116,6 +135,8 @@ export function ProcessingWorkflow() {
     setError("");
     setMesh("");
     setSource("");
+    setOpenings([]);
+    setOpeningCache(null);
     setBusy(false);
   }
   async function action(
@@ -235,6 +256,7 @@ export function ProcessingWorkflow() {
               job={job}
               session={session}
               update={setJob}
+              cacheOpenings={setOpeningCache}
               busy={busy}
               generate={(values) => action("geometry", values)}
             />

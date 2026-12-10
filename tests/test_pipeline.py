@@ -952,11 +952,20 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(len(doors), 1)
         self.assertAlmostEqual(windows[0]["width_px"], 12.0, delta=0.1)
         self.assertAlmostEqual(windows[0]["width_px"] * 0.1, 1.2, delta=0.0001)
-
         fitted_windows = sorted(
             polygons(shapes[3]),
             key=lambda part: (part.centroid.y, part.centroid.x, part.wkb),
         )
+        for opening, fitted_window in zip(windows, fitted_windows):
+            wall_faces = opening_to_wall_faces(
+                fitted_window,
+                shapes[1],
+            )
+            normal = np.asarray([-opening["axis"][1], opening["axis"][0]])
+            expected_depth = np.ptp(
+                np.asarray(wall_faces.exterior.coords) @ normal
+            )
+            self.assertAlmostEqual(opening["depth_px"], expected_depth, delta=1e-8)
         specifications = (
             (windows[0], fitted_windows[0], axes[0], 0.60, 1.80),
             (windows[1], fitted_windows[1], axes[1], 0.90, 1.80),

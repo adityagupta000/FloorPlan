@@ -9,6 +9,7 @@ import {
   palette,
   classes,
   HostedOpening,
+  OpeningCache,
   DetachedOpening,
   FittedOutline,
   ElevationInputs,
@@ -37,12 +38,14 @@ export function Review({
   session,
   update,
   generate,
+  cacheOpenings,
   busy,
 }: {
   job: Job;
   session: Session;
   update: (j: Job) => void;
   generate: (v: ReviewValues) => void;
+  cacheOpenings: (data: OpeningCache) => void;
   busy: boolean;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null),
@@ -186,6 +189,11 @@ export function Review({
       setDetachedOpenings(openingResponse.detached_openings);
       setFittedOutline(openingResponse.fitted_outline);
       setOutlineRevision(openingResponse.mask_revision);
+      cacheOpenings({
+        job_id: job.job_id,
+        mask_revision: openingResponse.mask_revision,
+        openings: openingResponse.openings,
+      });
       url = URL.createObjectURL(src);
       setSource(url);
       setReady(true);
@@ -197,7 +205,7 @@ export function Review({
       abort.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [session, job.mask_revision, w, h]);
+  }, [session, job.job_id, job.mask_revision, w, h, cacheOpenings]);
   useEffect(() => {
     if (previousMaskRevision.current !== job.mask_revision) {
       setOverrides({});

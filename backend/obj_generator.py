@@ -543,6 +543,10 @@ def _hosted_openings(shapes, mask_revision):
             if not host_ends(opening, shapes[1]):
                 continue
             faces, axis, width_px = _opening_wall_face_geometry(opening, shapes[1])
+            normal = np.asarray([-axis[1], axis[0]], dtype=float)
+            depth_px = float(
+                np.ptp(np.asarray(faces.exterior.coords, dtype=float) @ normal)
+            )
             identity = hashlib.sha256(
                 kind.encode() + b":" + opening.wkb
             ).hexdigest()[:20]
@@ -553,6 +557,7 @@ def _hosted_openings(shapes, mask_revision):
                     kind=kind,
                     class_id=cls,
                     width_px=float(width_px),
+                    depth_px=depth_px,
                     axis=axis,
                     center=[float(center[0]), float(center[1])],
                     opening=opening,
@@ -629,6 +634,7 @@ def hosted_openings_from_shapes(shapes, mask_revision):
             "opening_id": opening["opening_id"],
             "kind": opening["kind"],
             "width_px": opening["width_px"],
+            "depth_px": opening["depth_px"],
             "axis": [
                 float(opening["axis"][0]),
                 float(opening["axis"][1]),
