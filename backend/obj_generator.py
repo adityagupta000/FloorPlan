@@ -284,6 +284,7 @@ def build_scene(labels, scale):
         for part in polygons(shape):
             if len(scene.geometry) >= MAX_PARTS or len(part.exterior.coords) > MAX_RUNS:
                 raise Problem("geometry_limit", 422)
+            part = part.simplify(0, preserve_topology=True)
             mesh = trimesh.creation.extrude_polygon(
                 part, height=top - base, engine="earcut"
             )

@@ -374,8 +374,11 @@ class Pipeline(unittest.TestCase):
 
         original_diagonal = footprints(labels)[1]
         fitted_diagonal = fit_boundaries(labels)[1]
-        angle, length, thickness = dimensions(fitted_diagonal, 0.05)
-        before_angle, _, _ = dimensions(original_diagonal, 0.05)
+        scale = 0.05
+        angle, length, thickness = dimensions(fitted_diagonal, scale)
+        before_angle, _, before_thickness = dimensions(original_diagonal, scale)
+        # The fixture's three-pixel vertical band projects onto the wall normal.
+        expected_thickness = 3.0 * scale * np.cos(np.arctan(0.5))
         scene, warnings = build_scene(labels, 0.05)
         wall_meshes = [
             mesh for name, mesh in scene.geometry.items()
@@ -384,7 +387,11 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(warnings, ["floor_missing"])
         self.assertLess(abs(angle - np.degrees(np.arctan(0.5))), 1.5)
         self.assertLess(abs(before_angle - angle), 1.5)
-        self.assertLess(abs(thickness - 0.15), 0.025)
+        self.assertLess(abs(thickness - expected_thickness), scale * 0.05)
+        self.assertLess(
+            abs(thickness - expected_thickness),
+            abs(before_thickness - expected_thickness),
+        )
         self.assertLess(abs(length - 2.05), 0.05)
         self.assertLessEqual(original_diagonal.hausdorff_distance(fitted_diagonal), 1.0)
         self.assertTrue(all(np.isfinite(mesh.vertices).all() for mesh in wall_meshes))
@@ -407,7 +414,11 @@ class Pipeline(unittest.TestCase):
             "FIT diagonal: before_angle_deg=", round(before_angle, 3),
             "after_angle_deg=", round(angle, 3),
             "along_length_m=", round(length, 4),
+            "intended_perpendicular_thickness_m=", round(expected_thickness, 4),
+            "before_perpendicular_thickness_m=", round(before_thickness, 4),
             "perpendicular_thickness_m=", round(thickness, 4),
+            "fitted_thickness_error_px=",
+            round(abs(thickness - expected_thickness) / scale, 4),
             "before_vertices=", len(polygons(original_diagonal)[0].exterior.coords),
             "after_vertices=", len(polygons(fitted_diagonal)[0].exterior.coords),
         )
@@ -508,6 +519,31 @@ class Pipeline(unittest.TestCase):
                 "obj_unit_convention=m (model-space meters)",
             )
             self.assertLessEqual(mismatch, 0.0001)
+
+    def test_irregular_floor_hole_extrusion_is_watertight(self):
+        labels = np.zeros((120, 140), np.uint8)
+        labels[10:110, 10:130] = 4
+        for x in range(15, 125, 5):
+            labels[10:12, x] = 0
+        for y in range(15, 105, 5):
+            labels[y:y + 2, 128:130] = 0
+        labels[50:59, 60:69] = 0
+
+        floor_shape = fit_boundaries(labels)[4]
+        self.assertTrue(any(part.interiors for part in polygons(floor_shape)))
+        scene, warnings = build_scene(labels, 0.05)
+        floor_meshes = [
+            mesh for name, mesh in scene.geometry.items()
+            if name.startswith("floor_")
+        ]
+        self.assertEqual(warnings, [])
+        self.assertTrue(floor_meshes)
+        self.assertTrue(all(mesh.is_watertight for mesh in floor_meshes))
+        self.assertAlmostEqual(
+            sum(mesh.volume for mesh in floor_meshes),
+            floor_shape.area * 0.05**2 * 0.03,
+            places=6,
+        )
 
     def test_openings_fit_both_wall_faces_in_glb_and_obj(self):
         labels = np.full((40, 52), 4, np.uint8)
