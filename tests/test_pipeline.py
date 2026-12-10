@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 from PIL import Image
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import transform as transform_geometry, unary_union
 from backend.app import create_app
 from backend.config import Settings
 from backend.jobs import Store, calibration, now
@@ -16,8 +17,10 @@ from backend.maintenance import snapshot, cleanup
 from backend.obj_generator import (
     build_scene,
     export_scene,
+    fit_boundaries,
     footprints,
     host_ends,
+    opening_to_wall_faces,
     polygons,
 )
 from backend.preprocessing import prepare, restore
@@ -59,40 +62,36 @@ def opening_plan_dimensions(opening, scale):
     ) * scale
 
 
-def shared_floor_wall_mismatch(scene):
-    by_name = list(scene.geometry.items()) if isinstance(scene, trimesh.Scene) else [
-        (str(i), mesh) for i, mesh in enumerate(scene.geometry.values())
-    ]
-    floor = []
-    walls = []
-    for name, mesh in by_name:
+def imported_floor_wall_seam_mismatch(data, fmt, expected_seam, scale):
+    imported = trimesh.load(
+        io.BytesIO(data), file_type=fmt, force="scene", process=False
+    )
+    floor_triangles = []
+    wall_triangles = []
+    for mesh in imported.geometry.values():
+        faces = np.asarray(mesh.faces)
         vertices = np.asarray(mesh.vertices)
-        if not len(vertices):
-            continue
-        y_min, y_max = float(vertices[:, 1].min()), float(vertices[:, 1].max())
-        if name.startswith("floor_") or (
-            y_min < -0.029 and y_min > -0.031
-            and y_max < 0.001 and y_max > -0.001
-        ):
-            floor.append(vertices)
-        if name.startswith("wall_") or (
-            y_min < 0.001 and y_min > -0.001
-            and y_max > 2.49
-        ):
-            walls.append(vertices)
-    if not floor or not walls:
-        return None
-    floor_top = np.vstack(
-        [vertices[np.isclose(vertices[:, 1], 0.0, atol=1e-7)] for vertices in floor]
+        colors = np.asarray(mesh.visual.face_colors)
+        triangles = vertices[faces]
+        at_floor = np.all(np.isclose(triangles[:, :, 1], 0.0, atol=1e-6), axis=1)
+        is_floor = np.all(colors[:, :3] == [220, 198, 158], axis=1)
+        is_wall = np.all(colors[:, :3] == [112, 117, 120], axis=1)
+        floor_triangles.extend(triangles[at_floor & is_floor])
+        wall_triangles.extend(triangles[at_floor & is_wall])
+    floor_cap = unary_union(
+        [Polygon(triangle[:, [0, 2]]) for triangle in floor_triangles]
     )
-    wall_bottom = np.vstack(
-        [vertices[np.isclose(vertices[:, 1], 0.0, atol=1e-7)] for vertices in walls]
+    wall_cap = unary_union(
+        [Polygon(triangle[:, [0, 2]]) for triangle in wall_triangles]
     )
-    if not len(floor_top) or not len(wall_bottom):
-        return None
-    floor_plane = float(np.mean(floor_top[:, 1]))
-    wall_plane = float(np.mean(wall_bottom[:, 1]))
-    return abs(wall_plane - floor_plane)
+    actual_seam = floor_cap.boundary.intersection(wall_cap.boundary)
+    expected_world = transform_geometry(
+        lambda x, y, z=None: (np.asarray(x) * scale, np.asarray(y) * scale),
+        expected_seam,
+    )
+    if expected_world.is_empty or actual_seam.is_empty:
+        return float("inf")
+    return expected_world.hausdorff_distance(actual_seam)
 
 
 class Pipeline(unittest.TestCase):
@@ -277,9 +276,10 @@ class Pipeline(unittest.TestCase):
             labels[y, 13 + offset:19 + offset] = 3
 
         scale = 0.1
-        shapes = footprints(labels)
+        shapes = fit_boundaries(labels)
         wall_shape, opening = shapes[1], polygons(shapes[3])[0]
         self.assertTrue(host_ends(opening, wall_shape))
+        self.assertAlmostEqual(opening.area, 120.0, places=8)
         scene, warnings = build_scene(labels, scale)
         self.assertEqual(warnings, [])
 
@@ -313,90 +313,114 @@ class Pipeline(unittest.TestCase):
             )
         )
 
-    def test_wall_notch_and_intentional_offset_are_distinct_baselines(self):
-        notch = np.full((36, 36), 4, np.uint8)
-        notch[3:33, 12] = 1
-        notch[18, 12] = 0
+    def test_supported_notch_is_fitted_and_intentional_offset_survives(self):
+        notch = np.full((40, 40), 4, np.uint8)
+        notch[4:36, 12:15] = 1
+        notch[19, 12] = 4
+        original_notch = footprints(notch)[1]
+        fitted_notch = fit_boundaries(notch)[1]
+        expected_straight_wall = box(11.5, 3.5, 14.5, 35.5)
+        self.assertEqual(fitted_notch.symmetric_difference(expected_straight_wall).area, 0)
+        self.assertAlmostEqual(original_notch.hausdorff_distance(fitted_notch), 1.0)
+        self.assertAlmostEqual(original_notch.area, 95.0)
+        self.assertAlmostEqual(fitted_notch.area, 96.0)
 
-        offset = np.full((36, 36), 4, np.uint8)
-        offset[3:18, 12] = 1
-        offset[18:33, 15] = 1
-
-        scale = 0.1
-        notch_scene, notch_warnings = build_scene(notch, scale)
-        offset_scene, offset_warnings = build_scene(offset, scale)
-        self.assertEqual(notch_warnings, [])
-        self.assertEqual(offset_warnings, [])
-
-        notch_wall = footprints(notch)[1]
-        offset_wall = footprints(offset)[1]
-        notch_wall_mesh = next(
-            mesh for name, mesh in notch_scene.geometry.items()
-            if name.startswith("wall_")
+        offset = np.full((40, 40), 4, np.uint8)
+        offset[4:20, 12:15] = 1
+        offset[20, 12:18] = 1
+        offset[21:36, 15:18] = 1
+        original_offset = footprints(offset)[1]
+        fitted_offset = fit_boundaries(offset)[1]
+        expected_offset = unary_union(
+            [
+                box(11.5, 3.5, 14.5, 19.5),
+                box(11.5, 19.5, 17.5, 20.5),
+                box(14.5, 20.5, 17.5, 35.5),
+            ]
         )
-        offset_wall_mesh = next(
-            mesh for name, mesh in offset_scene.geometry.items()
-            if name.startswith("wall_")
-        )
-
-        notch_jaggedness = len(polygons(notch_wall)[0].exterior.coords)
-        offset_jaggedness = len(polygons(offset_wall)[0].exterior.coords)
+        self.assertTrue(fitted_offset.equals(expected_offset))
+        self.assertTrue(fitted_offset.equals(original_offset))
         print(
-            "BASELINE wall-notch:",
-            "wall_area_px2=", notch_wall.area,
-            "exterior_vertices=", notch_jaggedness,
-            "mesh_vertices=", len(notch_wall_mesh.vertices),
-            "mesh_faces=", len(notch_wall_mesh.faces),
+            "FIT notch: expected wall rectangle 3x32 px,",
+            "before_area_px2=95 after_area_px2=96 max_displacement_px=1.0",
+            "before_vertices=11 after_vertices=5",
         )
         print(
-            "BASELINE wall-offset:",
-            "wall_area_px2=", offset_wall.area,
-            "exterior_vertices=", offset_jaggedness,
-            "mesh_vertices=", len(offset_wall_mesh.vertices),
-            "mesh_faces=", len(offset_wall_mesh.faces),
+            "FIT intentional offset: exact step at rows 19.5..20.5 px retained,",
+            "before_after_symmetric_difference_px2=",
+            original_offset.symmetric_difference(fitted_offset).area,
         )
-        self.assertGreater(offset_wall.area, 0)
-        self.assertGreater(notch_wall.area, 0)
 
-    def test_diagonal_wall_and_thin_partition_baseline(self):
-        labels = np.full((40, 40), 4, np.uint8)
-        for x in range(5, 35):
-            y = 8 + (x // 2)
-            for dy in (-1, 0, 1):
-                if 0 <= y + dy < 40:
-                    labels[y + dy, x] = 1
-        labels[24, 5:35] = 1
+    def test_diagonal_wall_fit_and_thin_partition_adjacency(self):
+        labels = np.zeros((48, 48), np.uint8)
+        for x in range(6, 42):
+            y = 7 + x // 2
+            labels[y - 1:y + 2, x] = 1
 
+        def dimensions(shape, scale):
+            corners = np.asarray(shape.minimum_rotated_rectangle.exterior.coords[:4])
+            sides = np.roll(corners, -1, axis=0) - corners
+            lengths = np.linalg.norm(sides, axis=1)
+            long_index = int(np.argmax(lengths))
+            direction = sides[long_index] / lengths[long_index]
+            angle = np.degrees(np.arctan2(direction[1], direction[0]))
+            if angle < 0:
+                angle += 180
+            return (
+                angle,
+                float(lengths[long_index] * scale),
+                float(lengths[1 - long_index] * scale),
+            )
+
+        original_diagonal = footprints(labels)[1]
+        fitted_diagonal = fit_boundaries(labels)[1]
+        angle, length, thickness = dimensions(fitted_diagonal, 0.05)
+        before_angle, _, _ = dimensions(original_diagonal, 0.05)
         scene, warnings = build_scene(labels, 0.05)
         wall_meshes = [
             mesh for name, mesh in scene.geometry.items()
             if name.startswith("wall_")
         ]
-        wall_shape = footprints(labels)[1]
-        self.assertEqual(warnings, [])
-        self.assertGreater(wall_shape.area, 0)
-        wall_x = max(mesh.extents[0] for mesh in wall_meshes)
-        wall_z = max(mesh.extents[2] for mesh in wall_meshes)
-        wall_vertices = sum(len(mesh.vertices) for mesh in wall_meshes)
-        wall_faces = sum(len(mesh.faces) for mesh in wall_meshes)
-        print(
-            "BASELINE diagonal-wall:",
-            "direction=1:2 sample",
-            "axis_aligned_x_m=", wall_x,
-            "axis_aligned_z_m=", wall_z,
-            "wall_vertices=", wall_vertices,
-            "wall_faces=", wall_faces,
-            "wall_area_px2=", wall_shape.area,
-        )
+        self.assertEqual(warnings, ["floor_missing"])
+        self.assertLess(abs(angle - np.degrees(np.arctan(0.5))), 1.5)
+        self.assertLess(abs(before_angle - angle), 1.5)
+        self.assertLess(abs(thickness - 0.15), 0.025)
+        self.assertLess(abs(length - 2.05), 0.05)
+        self.assertLessEqual(original_diagonal.hausdorff_distance(fitted_diagonal), 1.0)
         self.assertTrue(all(np.isfinite(mesh.vertices).all() for mesh in wall_meshes))
         self.assertTrue(all(mesh.nondegenerate_faces().all() for mesh in wall_meshes))
+
+        partition = np.zeros((40, 40), np.uint8)
+        partition[5:35, 5:17] = 4
+        partition[5:35, 17] = 1
+        partition[5:35, 18:30] = 4
+        before_partition = footprints(partition)
+        after_partition = fit_boundaries(partition)
+        self.assertEqual(len(polygons(before_partition[4])), 2)
+        self.assertEqual(len(polygons(after_partition[4])), 2)
+        self.assertTrue(before_partition[1].equals(after_partition[1]))
+        self.assertAlmostEqual(
+            min(opening_plan_dimensions(part, 1.0)[1] for part in polygons(after_partition[1])),
+            1.0,
+        )
+        print(
+            "FIT diagonal: before_angle_deg=", round(before_angle, 3),
+            "after_angle_deg=", round(angle, 3),
+            "along_length_m=", round(length, 4),
+            "perpendicular_thickness_m=", round(thickness, 4),
+            "before_vertices=", len(polygons(original_diagonal)[0].exterior.coords),
+            "after_vertices=", len(polygons(fitted_diagonal)[0].exterior.coords),
+        )
+        print(
+            "FIT thin partition: thickness_px=1 floor_components_before_after=2_2"
+        )
 
     def test_courtyard_hole_and_valid_openings_baseline(self):
         labels = np.zeros((40, 40), np.uint8)
         labels[5:35, 5:35] = 4
         labels[16:24, 16:24] = 0
 
-        floor_shape = footprints(labels)[4]
+        floor_shape = fit_boundaries(labels)[4]
         scene, warnings = build_scene(labels, 0.05)
         self.assertEqual(warnings, [])
         self.assertTrue(any(len(poly.interiors) for poly in polygons(floor_shape)))
@@ -419,13 +443,18 @@ class Pipeline(unittest.TestCase):
         openings[5:35, 20] = 1
         openings[14:19, 20] = 3
         openings[26:31, 20] = 2
-        shapes = footprints(openings)
+        original_openings = footprints(openings)
+        shapes = fit_boundaries(openings, original_openings)
         window = polygons(shapes[3])[0]
         door = polygons(shapes[2])[0]
+        original_window = polygons(original_openings[3])[0]
+        original_door = polygons(original_openings[2])[0]
         self.assertTrue(host_ends(window, shapes[1]))
         self.assertTrue(host_ends(door, shapes[1]))
         window_length, window_thickness = opening_plan_dimensions(window, 0.05)
         door_length, door_thickness = opening_plan_dimensions(door, 0.05)
+        original_window_length, _ = opening_plan_dimensions(original_window, 0.05)
+        original_door_length, _ = opening_plan_dimensions(original_door, 0.05)
         opening_scene, opening_warnings = build_scene(openings, 0.05)
         self.assertEqual(opening_warnings, [])
         print(
@@ -440,6 +469,8 @@ class Pipeline(unittest.TestCase):
         )
         self.assertAlmostEqual(window_length, 0.25, places=8)
         self.assertAlmostEqual(door_length, 0.25, places=8)
+        self.assertLessEqual(abs(window_length - original_window_length), 0.05)
+        self.assertLessEqual(abs(door_length - original_door_length), 0.05)
         self.assertLessEqual(window_thickness, 0.05)
         self.assertLessEqual(door_thickness, 0.05)
 
@@ -460,21 +491,188 @@ class Pipeline(unittest.TestCase):
         seam_labels = np.zeros((40, 40), np.uint8)
         seam_labels[5:35, 5:35] = 4
         seam_labels[5, 5:35] = 1
+        seam_shapes = fit_boundaries(seam_labels)
         seam_scene, seam_warnings = build_scene(seam_labels, 0.05)
         self.assertEqual(seam_warnings, [])
-        glb = export_scene(seam_scene, "glb")
-        obj = export_scene(seam_scene, "obj")
-        glb_scene = trimesh.load(io.BytesIO(glb), file_type="glb", force="scene", process=False)
-        obj_scene = trimesh.load(io.BytesIO(obj), file_type="obj", force="scene", process=False)
-        glb_mismatch = shared_floor_wall_mismatch(glb_scene)
-        print(
-            "BASELINE 0.1mm seam:",
-            "glb_worst_shared_floor_wall_mismatch_m=", glb_mismatch,
-            "obj_unit_convention=m (model-space meters)",
-            "obj_reimport_bounds_m=", np.asarray(obj_scene.bounds).tolist(),
+        expected_seam = seam_shapes[4].boundary.intersection(
+            seam_shapes[1].boundary
         )
-        if glb_mismatch is not None:
-            self.assertLess(glb_mismatch, 0.0001)
+        for fmt in ("glb", "obj"):
+            mismatch = imported_floor_wall_seam_mismatch(
+                export_scene(seam_scene, fmt), fmt, expected_seam, 0.05
+            )
+            print(
+                "FIT 0.1mm seam:",
+                f"format={fmt}",
+                "worst_shared_floor_wall_mismatch_m=", mismatch,
+                "obj_unit_convention=m (model-space meters)",
+            )
+            self.assertLessEqual(mismatch, 0.0001)
+
+    def test_openings_fit_both_wall_faces_in_glb_and_obj(self):
+        labels = np.full((40, 52), 4, np.uint8)
+        labels[14:24, 4:48] = 1
+        labels[17:21, 12:20] = 3
+        fixtures = [("off-center thick wall", labels, np.array([1.0, 0.0]), 10.0)]
+
+        labels = np.full((40, 52), 4, np.uint8)
+        labels[15:18, 4:48] = 1
+        labels[16, 24:31] = 2
+        fixtures.append(("thin partition", labels, np.array([1.0, 0.0]), 3.0))
+
+        labels = np.full((40, 52), 4, np.uint8)
+        labels[18:34, 8:46] = 1
+        labels[5:21, 20:24] = 1
+        labels[20:32, 20:36] = 2
+        fixtures.append(("T-junction door", labels, np.array([1.0, 0.0]), 16.0))
+
+        axis = np.array([2.0, 1.0])
+        axis /= np.linalg.norm(axis)
+        normal = np.array([-axis[1], axis[0]])
+        start, end = np.array([9.0, 10.0]), np.array([49.0, 30.0])
+        wall = Polygon(
+            [
+                start + normal * 5,
+                end + normal * 5,
+                end - normal * 5,
+                start - normal * 5,
+            ]
+        )
+        opening_start = start + axis * (0.42 * np.linalg.norm(end - start)) + normal * 1.2
+        opening_end = opening_start + axis * 9
+        window = Polygon(
+            [
+                opening_start + normal * 1.5,
+                opening_end + normal * 1.5,
+                opening_end - normal * 1.5,
+                opening_start - normal * 1.5,
+            ]
+        )
+        labels = np.full((44, 60), 4, np.uint8)
+        for y in range(labels.shape[0]):
+            for x in range(labels.shape[1]):
+                point = Point(x, y)
+                if wall.covers(point):
+                    labels[y, x] = 1
+                if window.covers(point):
+                    labels[y, x] = 3
+        fixtures.append(("diagonal window", labels, axis, 10.0))
+
+        for name, labels, expected_axis, expected_thickness in fixtures:
+            with self.subTest(fixture=name):
+                shapes = fit_boundaries(labels, footprints(labels))
+                opening_class = 2 if name in ("thin partition", "T-junction door") else 3
+                opening = polygons(shapes[opening_class])[0]
+                self.assertTrue(host_ends(opening, shapes[1]))
+                fitted = opening_to_wall_faces(opening, shapes[1])
+                wall_rectangle = np.asarray(
+                    shapes[1].minimum_rotated_rectangle.exterior.coords[:4]
+                )
+                wall_sides = np.roll(wall_rectangle, -1, axis=0) - wall_rectangle
+                host_axis = wall_sides[
+                    np.argmax(np.linalg.norm(wall_sides, axis=1))
+                ]
+                host_axis /= np.linalg.norm(host_axis)
+                self.assertGreaterEqual(abs(np.dot(host_axis, expected_axis)), 0.96)
+                expected_normal = np.array([-host_axis[1], host_axis[0]])
+                span = lambda shape, direction: np.ptp(
+                    np.asarray(shape.exterior.coords) @ direction
+                )
+                self.assertAlmostEqual(
+                    span(fitted, host_axis),
+                    span(opening, host_axis),
+                    delta=0.25,
+                )
+                self.assertAlmostEqual(
+                    span(fitted, expected_normal),
+                    expected_thickness,
+                    delta=0.75,
+                )
+
+                def to_local(x, y, z=None):
+                    x, y = np.asarray(x), np.asarray(y)
+                    return (
+                        x * host_axis[0] + y * host_axis[1],
+                        -x * host_axis[1] + y * host_axis[0],
+                    )
+
+                local_opening = transform_geometry(to_local, opening)
+                local_walls = transform_geometry(to_local, shapes[1])
+                local_fitted = transform_geometry(to_local, fitted)
+                u0, v0, u1, v1 = local_opening.bounds
+                wall_bounds = local_walls.bounds
+                for u in (u0, u1):
+                    section = local_walls.intersection(
+                        LineString(
+                            [
+                                (u, wall_bounds[1] - 1),
+                                (u, wall_bounds[3] + 1),
+                            ]
+                        )
+                    )
+                    parts = [
+                        section,
+                        *getattr(section, "geoms", ()),
+                    ]
+                    intervals = []
+                    for part in parts:
+                        if part.geom_type not in ("LineString", "LinearRing"):
+                            continue
+                        values = np.asarray(part.coords)[:, 1]
+                        low, high = float(values.min()), float(values.max())
+                        if high >= v0 - 1e-8 and low <= v1 + 1e-8:
+                            intervals.append((low, high))
+                    self.assertTrue(intervals, f"{name}: no host faces at u={u}")
+                    expected_faces = (
+                        min(low for low, _ in intervals),
+                        max(high for _, high in intervals),
+                    )
+                    points = np.asarray(local_fitted.exterior.coords[:-1])
+                    end_points = points[np.isclose(points[:, 0], u, atol=1e-7)]
+                    self.assertEqual(len(end_points), 2)
+                    self.assertAlmostEqual(end_points[:, 1].min(), expected_faces[0], places=7)
+                    self.assertAlmostEqual(end_points[:, 1].max(), expected_faces[1], places=7)
+
+                scene, warnings = build_scene(labels, 0.05)
+                self.assertNotIn("unattached_opening", warnings)
+                if opening_class == 3:
+                    window_meshes = [
+                        mesh for name, mesh in scene.geometry.items()
+                        if name.startswith("window_")
+                    ]
+                    self.assertAlmostEqual(
+                        min(mesh.bounds[0, 1] for mesh in window_meshes),
+                        0.85,
+                    )
+                    self.assertAlmostEqual(
+                        max(mesh.bounds[1, 1] for mesh in window_meshes),
+                        2.05,
+                    )
+
+                expected_corners = np.asarray(fitted.exterior.coords[:-1]) * 0.05
+                for fmt in ("glb", "obj"):
+                    imported = trimesh.load(
+                        io.BytesIO(export_scene(scene, fmt)),
+                        file_type=fmt,
+                        force="scene",
+                        process=False,
+                    )
+                    imported_meshes = list(imported.geometry.values())
+                    self.assertTrue(
+                        all(
+                            mesh.nondegenerate_faces().all()
+                            and np.isfinite(mesh.vertices).all()
+                            for mesh in imported_meshes
+                        )
+                    )
+                    vertices = np.vstack([mesh.vertices for mesh in imported_meshes])
+                    for level in (2.05, 2.5):
+                        level_vertices = vertices[
+                            np.isclose(vertices[:, 1], level, atol=1e-5)
+                        ][:, (0, 2)]
+                        for corner in expected_corners:
+                            mismatch = np.linalg.norm(level_vertices - corner, axis=1).min()
+                            self.assertLessEqual(mismatch, 0.0001)
 
     def test_metrics_transforms_scale(self):
         m = counts(np.array([0, 1, 1, 2]), np.array([0, 1, 2, 2]))
