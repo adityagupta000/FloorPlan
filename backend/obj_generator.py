@@ -20,6 +20,8 @@ MAX_PARTS = 4_000
 MAX_FACES = 500_000
 FIT_TOLERANCE_PX = 1.0
 FIT_MAX_DISPLACEMENT_PX = 1.0
+FIT_TILE_SIZE_PX = 64
+FIT_WIDTH_AGREEMENT_PX = 0.1  # The analytic diagonal raster differs by 0.058 px.
 COLORS = {
     "wall": [112, 117, 120, 255],
     "window": [60, 143, 172, 255],
@@ -71,6 +73,222 @@ def polygons(shape):
     )
 
 
+def _shared_length(left, right):
+    left_boundary, right_boundary = left.boundary, right.boundary
+    if left_boundary is None or right_boundary is None:
+        return 0.0
+    return left_boundary.intersection(right_boundary).length
+
+
+def _oblique_angle(shape):
+    if len(polygons(shape)) != 1:
+        return None
+    corners = np.asarray(shape.minimum_rotated_rectangle.exterior.coords[:4])
+    sides = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(sides, axis=1)
+    direction = sides[np.argmax(lengths)] / lengths.max()
+    angle = abs(np.degrees(np.arctan2(direction[1], direction[0]))) % 180
+    return min(angle, 180 - angle)
+
+
+def _fit_oblique_wall(shape, tile):
+    parts = polygons(shape)
+    if len(parts) != 1 or parts[0].interiors:
+        return None
+    part = parts[0]
+    if part.boundary.intersection(tile.boundary).length > 1e-8:
+        return None
+
+    corners = np.asarray(shape.minimum_rotated_rectangle.exterior.coords[:4])
+    sides = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(sides, axis=1)
+    direction = sides[np.argmax(lengths)] / lengths.max()
+    angle = _oblique_angle(shape)
+    # At 45 degrees both raster edge directions provide equally plausible faces.
+    if 44 <= angle <= 46:
+        return None
+
+    points = np.asarray(part.exterior.coords[:-1])
+    ends = np.roll(points, -1, axis=0)
+    edges = ends - points
+    edge_lengths = np.linalg.norm(edges, axis=1)
+    midpoints = (points + ends) / 2
+    along = np.abs((edges / edge_lengths[:, None]) @ direction)
+    selected = np.flatnonzero(along > 0.7)
+    if len(selected) < 8:
+        return None
+
+    normal = np.array([-direction[1], direction[0]])
+    projections = midpoints[selected] @ normal
+    ordered = selected[np.argsort(projections)]
+    best = None
+    for split in range(3, len(ordered) - 2):
+        lower, upper = ordered[:split], ordered[split:]
+        lower_values = midpoints[lower] @ normal
+        upper_values = midpoints[upper] @ normal
+        lower_weights, upper_weights = edge_lengths[lower], edge_lengths[upper]
+        lower_mean = np.average(lower_values, weights=lower_weights)
+        upper_mean = np.average(upper_values, weights=upper_weights)
+        error = np.sum(lower_weights * (lower_values - lower_mean) ** 2)
+        error += np.sum(upper_weights * (upper_values - upper_mean) ** 2)
+        if best is None or error < best[0]:
+            best = error, lower, upper
+    if best is None:
+        return None
+
+    directions = []
+    for group in best[1:]:
+        group_points = midpoints[group]
+        weights = edge_lengths[group]
+        center = np.average(group_points, axis=0, weights=weights)
+        offsets = group_points - center
+        covariance = np.einsum("i,ij,ik->jk", weights, offsets, offsets)
+        _, vectors = np.linalg.eigh(covariance)
+        fitted_direction = vectors[:, -1]
+        if np.dot(fitted_direction, direction) < 0:
+            fitted_direction = -fitted_direction
+        directions.append(fitted_direction)
+    if np.degrees(
+        np.arccos(np.clip(np.dot(directions[0], directions[1]), -1, 1))
+    ) > 2:
+        return None
+    direction = directions[0] + directions[1]
+    direction /= np.linalg.norm(direction)
+    normal = np.array([-direction[1], direction[0]])
+    offsets = [
+        np.average(midpoints[group] @ normal, weights=edge_lengths[group])
+        for group in best[1:]
+    ]
+    low, high = sorted(offsets)
+    if high - low <= 1:
+        return None
+    along_coordinates = points @ direction
+    start, end = along_coordinates.min(), along_coordinates.max()
+    if abs((high - low) - part.area / (end - start)) > FIT_WIDTH_AGREEMENT_PX:
+        return None
+    # Keep a numerical margin so the fitted boundary remains strictly in-bounds.
+    safety_margin = min(1e-6, (high - low - 1) / 2)
+    low += safety_margin
+    high -= safety_margin
+
+    fitted = Polygon(
+        [
+            start * direction + low * normal,
+            end * direction + low * normal,
+            end * direction + high * normal,
+            start * direction + high * normal,
+        ]
+    )
+    if (
+        not fitted.is_valid
+        or part.hausdorff_distance(fitted) > FIT_MAX_DISPLACEMENT_PX + 1e-8
+        or sum(edge_lengths[selected]) < 0.6 * (end - start)
+    ):
+        return None
+    return fitted
+
+
+def _tile_partition(labels, shapes, bounds):
+    x0, y0, x1, y1 = bounds
+    tile = box(x0 - 0.5, y0 - 0.5, x1 - 0.5, y1 - 0.5)
+    original = {
+        cls: shapes[cls].intersection(tile)
+        for cls in range(1, 5)
+    }
+    original[0] = tile.difference(unary_union(list(original.values())))
+
+    linework = [tile.boundary]
+    linework.extend(
+        shape.boundary for shape in original.values() if not shape.is_empty
+    )
+    regions = list(polygonize(unary_union(linework)))
+    if len(regions) > MAX_RUNS or not regions or not coverage_is_valid(regions):
+        return original, "invalid_source_coverage"
+
+    height, width = labels.shape
+    classes = []
+    for region in regions:
+        point = region.representative_point()
+        x = min(width - 1, max(0, int(np.floor(point.x + 0.5))))
+        y = min(height - 1, max(0, int(np.floor(point.y + 0.5))))
+        classes.append(int(labels[y, x]))
+
+    fitted_regions = coverage_simplify(regions, FIT_TOLERANCE_PX)
+    if (
+        not coverage_is_valid(fitted_regions)
+        or abs(unary_union(fitted_regions).symmetric_difference(tile).area) > 1e-8
+    ):
+        return original, "invalid_candidate_coverage"
+
+    fitted = {
+        cls: (
+            unary_union(
+                [
+                    region
+                    for region, label in zip(fitted_regions, classes)
+                    if label == cls
+                ]
+            )
+            if cls in classes
+            else Polygon()
+        )
+        for cls in range(5)
+    }
+    if (
+        all(original[cls].is_empty for cls in range(2, 5))
+        and not original[1].is_empty
+    ):
+        angle = _oblique_angle(original[1])
+        if angle is not None and (0 < angle < 44 or 46 < angle < 90):
+            joint_wall = _fit_oblique_wall(original[1], tile)
+            if joint_wall is None:
+                return original, "ambiguous_wall_fit"
+            fitted[1] = joint_wall
+            fitted[0] = tile.difference(joint_wall)
+
+    for cls in range(5):
+        before, after = original[cls], fitted[cls]
+        if (
+            not after.is_valid
+            or (
+                before.is_empty != after.is_empty
+                or (
+                    not before.is_empty
+                    and hausdorff_distance(
+                        before, after, densify=0.25
+                    )
+                    > FIT_MAX_DISPLACEMENT_PX + 1e-8
+                )
+            )
+            or len(polygons(before)) != len(polygons(after))
+            or sum(len(part.interiors) for part in polygons(before))
+            != sum(len(part.interiors) for part in polygons(after))
+        ):
+            return original, "geometry_or_displacement"
+
+    for left in range(5):
+        for right in range(left + 1, 5):
+            if (
+                (_shared_length(original[left], original[right]) > 1e-8)
+                != (_shared_length(fitted[left], fitted[right]) > 1e-8)
+            ):
+                return original, "adjacency_change"
+
+    for cls in range(5):
+        if original[cls].is_empty:
+            continue
+        before_boundary, after_boundary = (
+            original[cls].boundary,
+            fitted[cls].boundary,
+        )
+        before_border = before_boundary.intersection(tile.boundary)
+        after_border = after_boundary.intersection(tile.boundary)
+        if before_border.symmetric_difference(after_border).length > 1e-8:
+            return original, "tile_border_change"
+
+    return fitted, None
+
+
 def fit_boundaries(labels, shapes=None):
     """Simplify shared mask edges by at most one source pixel, or keep them intact."""
     if shapes is None:
@@ -87,53 +305,73 @@ def fit_boundaries(labels, shapes=None):
     if abs(unary_union(regions).symmetric_difference(domain).area) > 1e-8:
         return shapes
 
-    classes = []
-    for region in regions:
-        point = region.representative_point()
-        x = min(width - 1, max(0, int(np.floor(point.x + 0.5))))
-        y = min(height - 1, max(0, int(np.floor(point.y + 0.5))))
-        classes.append(int(labels[y, x]))
-
-    fitted_regions = coverage_simplify(regions, FIT_TOLERANCE_PX)
-    if not coverage_is_valid(fitted_regions):
-        return shapes
-    fitted = {}
-    for cls in range(5):
-        parts = [
-            region
-            for region, label in zip(fitted_regions, classes)
-            if label == cls
-        ]
-        fitted[cls] = unary_union(parts) if parts else Polygon()
     original = {
         0: domain.difference(unary_union([shapes[cls] for cls in range(1, 5)])),
         **shapes,
     }
+    tile_parts = {cls: [] for cls in range(5)}
+    for y0 in range(0, height, FIT_TILE_SIZE_PX):
+        for x0 in range(0, width, FIT_TILE_SIZE_PX):
+            fitted_tile, _ = _tile_partition(
+                labels,
+                shapes,
+                (
+                    x0,
+                    y0,
+                    min(width, x0 + FIT_TILE_SIZE_PX),
+                    min(height, y0 + FIT_TILE_SIZE_PX),
+                ),
+            )
+            for cls in range(5):
+                tile_parts[cls].append(fitted_tile[cls])
+    fitted = {cls: unary_union(parts) for cls, parts in tile_parts.items()}
+
+    fitted_linework = [domain.boundary]
+    fitted_linework.extend(
+        fitted[cls].boundary
+        for cls in range(1, 5)
+        if not fitted[cls].is_empty
+    )
+    fitted_regions = list(polygonize(unary_union(fitted_linework)))
+    if (
+        len(fitted_regions) > MAX_RUNS
+        or not fitted_regions
+        or not coverage_is_valid(fitted_regions)
+        or abs(unary_union(fitted_regions).symmetric_difference(domain).area)
+        > 1e-8
+    ):
+        return shapes
+
     for cls in range(5):
         before, after = original[cls], fitted[cls]
         if (
             not after.is_valid
-            or hausdorff_distance(
-                before, after, densify=0.25
-            ) > FIT_MAX_DISPLACEMENT_PX + 1e-8
+            or (
+                before.is_empty != after.is_empty
+                or (
+                    not before.is_empty
+                    and hausdorff_distance(
+                        before, after, densify=0.25
+                    )
+                    > FIT_MAX_DISPLACEMENT_PX + 1e-8
+                )
+            )
             or len(polygons(before)) != len(polygons(after))
             or sum(len(part.interiors) for part in polygons(before))
             != sum(len(part.interiors) for part in polygons(after))
         ):
             return shapes
 
-    def shared_length(left, right):
-        if left.is_empty or right.is_empty:
-            return 0.0
-        return left.boundary.intersection(right.boundary).length
-
     for left in range(5):
         for right in range(left + 1, 5):
-            before_touch = shared_length(original[left], original[right]) > 1e-8
-            after_touch = shared_length(fitted[left], fitted[right]) > 1e-8
+            before_touch = _shared_length(original[left], original[right]) > 1e-8
+            after_touch = _shared_length(fitted[left], fitted[right]) > 1e-8
             if before_touch != after_touch:
                 return shapes
-    return {cls: fitted[cls] for cls in range(1, 5)}
+    return {
+        cls: fitted[cls].simplify(0, preserve_topology=True)
+        for cls in range(1, 5)
+    }
 
 
 def host_ends(opening, walls):

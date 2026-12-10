@@ -351,6 +351,157 @@ class Pipeline(unittest.TestCase):
             original_offset.symmetric_difference(fitted_offset).area,
         )
 
+    def test_local_fit_keeps_safe_tiles_when_one_candidate_is_rejected(self):
+        labels = np.full((128, 256), 4, np.uint8)
+        labels[10:16, 4:60] = 1
+        labels[10:16, 16:24] = 3
+        labels[10:16, 40:48] = 2
+        labels[10, 31] = 4
+
+        labels[10:16, 68:124] = 1
+        labels[10, 90] = 4
+
+        labels[:, 160] = 1
+        labels[20:28, 144:152] = 0
+
+        labels[6:58, 220:226] = 1
+        labels[32, 218:220] = 1
+
+        original = footprints(labels)
+        fitted = fit_boundaries(labels, original)
+
+        def vertex_count(shape):
+            return sum(
+                len(part.exterior.coords) - 1
+                + sum(len(ring.coords) - 1 for ring in part.interiors)
+                for part in polygons(shape)
+            )
+        first_tile = box(-0.5, -0.5, 63.5, 63.5)
+        second_tile = box(63.5, -0.5, 127.5, 63.5)
+        rejected_tile = box(191.5, -0.5, 255.5, 63.5)
+
+        self.assertGreater(
+            original[1].intersection(first_tile).symmetric_difference(
+                fitted[1].intersection(first_tile)
+            ).area,
+            0,
+        )
+        self.assertEqual(
+            fitted[1].intersection(second_tile).area,
+            box(67.5, 9.5, 123.5, 15.5).area,
+        )
+        self.assertTrue(
+            fitted[1].intersection(rejected_tile).equals(
+                original[1].intersection(rejected_tile)
+            )
+        )
+
+        door = polygons(fitted[2])[0]
+        window = polygons(fitted[3])[0]
+        self.assertTrue(host_ends(door, fitted[1]))
+        self.assertTrue(host_ends(window, fitted[1]))
+        self.assertEqual(opening_plan_dimensions(door, 1.0), (8.0, 6.0))
+        self.assertEqual(opening_plan_dimensions(window, 1.0), (8.0, 6.0))
+        self.assertEqual(len(polygons(fitted[4])), 2)
+        self.assertTrue(any(part.interiors for part in polygons(fitted[4])))
+        self.assertLess(vertex_count(fitted[1]), vertex_count(original[1]))
+        self.assertLess(vertex_count(fitted[4]), vertex_count(original[4]))
+
+        scene, warnings = build_scene(labels, 0.05)
+        self.assertNotIn("unattached_opening", warnings)
+        self.assertTrue(
+            all(mesh.is_watertight for mesh in scene.geometry.values())
+        )
+
+    def test_analytic_wall_rasters_measure_fitting_error(self):
+        max_angle_error = 0.0
+        max_length_error = 0.0
+        max_centerline_shift = 0.0
+        max_boundary_displacement = 0.0
+        max_relative_thickness_error = 0.0
+
+        for angle in (0, 26.565, 45, 63.435, 90):
+            radians = np.radians(angle)
+            direction = np.array([np.cos(radians), np.sin(radians)])
+            normal = np.array([-direction[1], direction[0]])
+            for thickness, offset in ((2.5, 0.15), (4.0, 0.35), (6.0, 0.6)):
+                with self.subTest(
+                    angle=angle, thickness=thickness, offset=offset
+                ):
+                    start = np.array([24.15 + offset, 28.35 - offset])
+                    length = 78.0
+                    yy, xx = np.mgrid[0:128, 0:128]
+                    relative = np.stack((xx, yy), axis=-1) - start
+                    along = relative @ direction
+                    across = relative @ normal
+                    labels = np.zeros((128, 128), np.uint8)
+                    labels[
+                        (along >= 0)
+                        & (along <= length)
+                        & (np.abs(across) <= thickness / 2)
+                    ] = 1
+
+                    raw = footprints(labels)[1]
+                    fitted = fit_boundaries(labels)[1]
+                    self.assertEqual(len(polygons(fitted)), 1)
+                    rectangle = np.asarray(
+                        fitted.minimum_rotated_rectangle.exterior.coords[:4]
+                    )
+                    sides = np.roll(rectangle, -1, axis=0) - rectangle
+                    side_lengths = np.linalg.norm(sides, axis=1)
+                    long_index = int(np.argmax(side_lengths))
+                    fitted_direction = sides[long_index] / side_lengths[long_index]
+                    fitted_angle = abs(
+                        np.degrees(
+                            np.arctan2(
+                                fitted_direction[1], fitted_direction[0]
+                            )
+                        )
+                    ) % 180
+                    fitted_angle = min(fitted_angle, 180 - fitted_angle)
+                    angle_error = abs(fitted_angle - angle)
+                    length_error = abs(side_lengths[long_index] - length)
+                    fitted_thickness = side_lengths[1 - long_index]
+                    centerline_shift = abs(
+                        (
+                            np.asarray(fitted.centroid.coords[0])
+                            - start
+                            - length / 2 * direction
+                        )
+                        @ normal
+                    )
+                    boundary_displacement = raw.hausdorff_distance(fitted)
+                    relative_thickness_error = (
+                        abs(fitted_thickness - thickness) / thickness
+                    )
+
+                    max_angle_error = max(max_angle_error, angle_error)
+                    max_length_error = max(max_length_error, length_error)
+                    max_centerline_shift = max(
+                        max_centerline_shift, centerline_shift
+                    )
+                    max_boundary_displacement = max(
+                        max_boundary_displacement, boundary_displacement
+                    )
+                    max_relative_thickness_error = max(
+                        max_relative_thickness_error,
+                        relative_thickness_error,
+                    )
+                    self.assertAlmostEqual(raw.area, fitted.area, places=7)
+                    self.assertLessEqual(angle_error, 2.0)
+                    self.assertLessEqual(length_error, 2.0)
+                    self.assertLessEqual(centerline_shift, 1.0)
+                    self.assertLessEqual(boundary_displacement, 1.0 + 1e-8)
+
+        print(
+            "ANALYTIC wall raster maxima:",
+            f"angle_error_deg={max_angle_error:.3f}",
+            f"along_length_error_px={max_length_error:.3f}",
+            f"centerline_shift_px={max_centerline_shift:.3f}",
+            f"boundary_displacement_px={max_boundary_displacement:.3f}",
+            f"relative_thickness_error={max_relative_thickness_error:.3f}",
+        )
+
     def test_diagonal_wall_fit_and_thin_partition_adjacency(self):
         labels = np.zeros((48, 48), np.uint8)
         for x in range(6, 42):
