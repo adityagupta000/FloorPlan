@@ -1063,6 +1063,9 @@ class Pipeline(unittest.TestCase):
         response = self.client.get(url + "/openings", headers=headers)
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(response.json["mask_revision"], 1)
+        self.assertIn("fitted_outline", response.json)
+        self.assertIsInstance(response.json["fitted_outline"], list)
+        self.assertIn("detached_openings", response.json)
         openings = response.json["openings"]
         window = next(item for item in openings if item["kind"] == "window")
         door = next(item for item in openings if item["kind"] == "door")
@@ -1211,6 +1214,10 @@ class Pipeline(unittest.TestCase):
         process(self.store, queued, self.predictor)
         completed = self.client.get(url, headers=headers).json
         self.assertEqual(completed["state"], "completed")
+        completed_openings = self.client.get(url + "/openings", headers=headers)
+        self.assertEqual(completed_openings.status_code, 200)
+        self.assertEqual(completed_openings.json["mask_revision"], 2)
+        self.assertIn("fitted_outline", completed_openings.json)
         self.assertEqual(
             completed["vertical_dimensions"],
             {

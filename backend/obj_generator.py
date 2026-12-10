@@ -546,6 +546,7 @@ def _hosted_openings(shapes, mask_revision):
             identity = hashlib.sha256(
                 kind.encode() + b":" + opening.wkb
             ).hexdigest()[:20]
+            center = np.asarray(opening.centroid.coords[0], dtype=float)
             hosted.append(
                 dict(
                     opening_id=f"r{mask_revision}-{kind}-{identity}",
@@ -553,11 +554,67 @@ def _hosted_openings(shapes, mask_revision):
                     class_id=cls,
                     width_px=float(width_px),
                     axis=axis,
+                    center=[float(center[0]), float(center[1])],
                     opening=opening,
                     wall_faces=faces,
                 )
             )
     return hosted
+
+
+def _ring_coordinates(ring):
+    return [[float(x), float(y)] for x, y in ring.coords]
+
+
+def fitted_outline_from_shapes(shapes):
+    """Bounded source-pixel outline payload for review and inspection."""
+    boundaries = []
+    for cls in range(1, 5):
+        polygons_payload = []
+        for part in polygons(shapes[cls]):
+            if not part.is_valid or part.is_empty:
+                continue
+            polygons_payload.append(
+                dict(
+                    exterior=_ring_coordinates(part.exterior),
+                    interiors=[
+                        _ring_coordinates(interior) for interior in part.interiors
+                    ],
+                )
+            )
+            if sum(len(payload["exterior"]) for payload in polygons_payload) > MAX_RUNS:
+                raise Problem("geometry_limit", 422)
+        if polygons_payload:
+            boundaries.append(dict(class_id=cls, polygons=polygons_payload))
+    return boundaries
+
+
+def detached_openings_from_shapes(shapes, mask_revision):
+    detached = []
+    for cls in (2, 3):
+        kind = "door" if cls == 2 else "window"
+        for opening in polygons(shapes[cls]):
+            if host_ends(opening, shapes[1]):
+                continue
+            center = np.asarray(opening.centroid.coords[0], dtype=float)
+            min_x, min_y, max_x, max_y = opening.bounds
+            identity = hashlib.sha256(
+                kind.encode() + b":" + opening.wkb
+            ).hexdigest()[:20]
+            detached.append(
+                dict(
+                    opening_id=f"r{mask_revision}-{kind}-{identity}",
+                    kind=kind,
+                    center=[float(center[0]), float(center[1])],
+                    bounds=[
+                        float(min_x),
+                        float(min_y),
+                        float(max_x),
+                        float(max_y),
+                    ],
+                )
+            )
+    return detached
 
 
 def hosted_openings(labels, mask_revision):
@@ -572,6 +629,11 @@ def hosted_openings_from_shapes(shapes, mask_revision):
             "opening_id": opening["opening_id"],
             "kind": opening["kind"],
             "width_px": opening["width_px"],
+            "axis": [
+                float(opening["axis"][0]),
+                float(opening["axis"][1]),
+            ],
+            "center": opening["center"],
         }
         for opening in _hosted_openings(shapes, mask_revision)
     ]

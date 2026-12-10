@@ -9,6 +9,8 @@ import {
   palette,
   classes,
   HostedOpening,
+  DetachedOpening,
+  FittedOutline,
   ElevationInputs,
 } from "@/lib/jobs";
 type Point = [number, number];
@@ -53,6 +55,11 @@ export function Review({
     [distance, setDistance] = useState(""),
     [unit, setUnit] = useState("m");
   const [openings, setOpenings] = useState<HostedOpening[]>([]);
+  const [detachedOpenings, setDetachedOpenings] = useState<DetachedOpening[]>([]);
+  const [fittedOutline, setFittedOutline] = useState<FittedOutline[]>([]);
+  const [outlineRevision, setOutlineRevision] = useState<number | null>(null);
+  const [outlineView, setOutlineView] = useState<"labels" | "outline">("labels");
+  const [locatedDetached, setLocatedDetached] = useState("");
   const [selectedOpening, setSelectedOpening] = useState("");
   const [verticalUnit, setVerticalUnit] = useState("m");
   const [dimensions, setDimensions] = useState({
@@ -86,6 +93,54 @@ export function Review({
     }
     ctx.putImageData(frame, 0, 0);
   }
+  function paintOutline() {
+    const ctx = canvas.current?.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    const colors: Record<number, string> = {
+      1: "#111827",
+      2: "#ef4444",
+      3: "#06b6d4",
+      4: "#d6a86b",
+    };
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    ctx.lineJoin = "round";
+    for (const group of fittedOutline) {
+      ctx.strokeStyle = colors[group.class_id] || "#22c55e";
+      ctx.fillStyle =
+        group.class_id === 1
+          ? "rgba(17,24,39,0.10)"
+          : group.class_id === 4
+            ? "rgba(214,168,107,0.10)"
+            : "rgba(0,0,0,0)";
+      for (const polygon of group.polygons) {
+        ctx.beginPath();
+        const exterior = polygon.exterior;
+        exterior.forEach(([x, y], index) => {
+          const cx = x + 0.5;
+          const cy = y + 0.5;
+          if (index === 0) ctx.moveTo(cx, cy);
+          else ctx.lineTo(cx, cy);
+        });
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        for (const hole of polygon.interiors) {
+          ctx.beginPath();
+          hole.forEach(([x, y], index) => {
+            const cx = x + 0.5;
+            const cy = y + 0.5;
+            if (index === 0) ctx.moveTo(cx, cy);
+            else ctx.lineTo(cx, cy);
+          });
+          ctx.closePath();
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  }
   useEffect(() => {
     const abort = new AbortController();
     let url = "";
@@ -105,6 +160,8 @@ export function Review({
         }).then((response) => response.json() as Promise<{
           mask_revision: number;
           openings: HostedOpening[];
+          detached_openings: DetachedOpening[];
+          fitted_outline: FittedOutline[];
         }>),
       ]);
       if (openingResponse.mask_revision !== job.mask_revision)
@@ -124,8 +181,11 @@ export function Review({
       if (data.some((x) => x > 4)) throw new Error("Invalid label image");
       labels.current = data;
       undo.current = null;
-      paint(data);
+      if (outlineView === "labels") paint(data);
       setOpenings(openingResponse.openings);
+      setDetachedOpenings(openingResponse.detached_openings);
+      setFittedOutline(openingResponse.fitted_outline);
+      setOutlineRevision(openingResponse.mask_revision);
       url = URL.createObjectURL(src);
       setSource(url);
       setReady(true);
@@ -148,6 +208,10 @@ export function Review({
       previousMaskRevision.current = job.mask_revision;
     }
   }, [job.mask_revision]);
+  useEffect(() => {
+    if (outlineView === "outline") paintOutline();
+    else if (labels.current) paint(labels.current);
+  }, [outlineView, fittedOutline, w, h]);
   function point(e: React.PointerEvent<HTMLCanvasElement>): Point {
     const rect = e.currentTarget.getBoundingClientRect();
     return [
@@ -272,12 +336,41 @@ export function Review({
       <div className="controls">
         <label>
           Tool{" "}
-          <select value={mode} onChange={(e) => setMode(e.target.value)}>
+          <select
+            value={mode}
+            onChange={(e) => {
+              setMode(e.target.value);
+              if (e.target.value !== "inspect") setOutlineView("labels");
+            }}
+          >
             <option value="inspect">Inspect</option>
             <option value="brush">Correct labels</option>
             <option value="scale">Set scale</option>
           </select>
         </label>
+        <fieldset className="outline-switch" aria-label="Review overlay">
+          <legend>Review overlay</legend>
+          <label>
+            <input
+              type="radio"
+              name="review-overlay"
+              value="labels"
+              checked={outlineView === "labels"}
+              onChange={() => setOutlineView("labels")}
+            />{" "}
+            Saved labels
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="review-overlay"
+              value="outline"
+              checked={outlineView === "outline"}
+              onChange={() => setOutlineView("outline")}
+            />{" "}
+            Fitted outline
+          </label>
+        </fieldset>
         <label>
           <input
             type="checkbox"
@@ -307,7 +400,7 @@ export function Review({
           height={h}
           aria-label="Segmentation and calibration canvas"
           style={{
-            opacity: overlay ? 0.68 : 0,
+            opacity: outlineView === "outline" ? 1 : overlay ? 0.68 : 0,
             touchAction: mode === "inspect" ? "auto" : "none",
           }}
           onPointerDown={(e) => {
@@ -344,6 +437,23 @@ export function Review({
             {i + 1}
           </span>
         ))}
+        {locatedDetached && (() => {
+          const detached = detachedOpenings.find(
+            (opening) => opening.opening_id === locatedDetached,
+          );
+          if (!detached) return null;
+          return (
+            <span
+              className="marker detached-marker"
+              style={{
+                left: (100 * (detached.center[0] + 0.5)) / w + "%",
+                top: (100 * (detached.center[1] + 0.5)) / h + "%",
+              }}
+            >
+              !
+            </span>
+          );
+        })()}
       </div>
       <div className="controls">
         {classes.map((c, i) => (
@@ -369,6 +479,18 @@ export function Review({
             Undo last stroke
           </button>
         </div>
+      )}
+      {dirty && outlineRevision !== null && (
+        <p role="status">
+          Unsaved brush edits are not included. The fitted outline represents
+          saved mask revision {outlineRevision}.
+        </p>
+      )}
+      {!dirty && outlineView === "outline" && outlineRevision !== null && (
+        <p>
+          Fitted outline from saved mask revision {outlineRevision}. It reflects
+          accepted local boundary fits and retains any fallback edges.
+        </p>
       )}
       {(mode === "scale" || points.length > 0) && (
         <div className="controls">
@@ -498,6 +620,41 @@ export function Review({
           is head minus sill; the clear opening is reduced by the two 35 mm
           rails. Opening width and plan scale are unchanged by height inputs.
         </p>
+        {detachedOpenings.length > 0 && (
+          <div className="controls">
+            <label>
+              Detached opening warning{" "}
+              <select
+                aria-label="Detached opening warning"
+                value={locatedDetached}
+                onChange={(e) => {
+                  setLocatedDetached(e.target.value);
+                  setOutlineView("outline");
+                }}
+              >
+                <option value="">Select a detached opening</option>
+                {detachedOpenings.map((opening) => (
+                  <option key={opening.opening_id} value={opening.opening_id}>
+                    {opening.kind} — omitted from the generated mesh
+                  </option>
+                ))}
+              </select>
+            </label>
+            {locatedDetached && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setOutlineView("labels");
+                  setLocatedDetached("");
+                  setMode("brush");
+                }}
+              >
+                Return to review and brush
+              </button>
+            )}
+          </div>
+        )}
         {openings.length > 0 && (
           <>
             <p>

@@ -1,6 +1,14 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, api, base, endpoint, Job, Session } from "@/lib/jobs";
+import {
+  ApiError,
+  api,
+  base,
+  endpoint,
+  HostedOpening,
+  Job,
+  Session,
+} from "@/lib/jobs";
 import { Review, ReviewValues } from "./workflow/review";
 import { Model3DViewer } from "./model-3d-viewer";
 import { StepIndicator } from "./workflow/step-indicator";
@@ -12,7 +20,8 @@ export function ProcessingWorkflow() {
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [mesh, setMesh] = useState(""),
-    [source, setSource] = useState("");
+    [source, setSource] = useState(""),
+    [openings, setOpenings] = useState<HostedOpening[]>([]);
   const generation = useRef(0);
   const pending = Boolean(job && /_(queued|running)$/.test(job.state));
   useEffect(() => {
@@ -77,6 +86,27 @@ export function ProcessingWorkflow() {
       abort.abort();
       if (url) URL.revokeObjectURL(url);
     };
+  }, [session, completed]);
+  useEffect(() => {
+    if (!session || !completed) {
+      setOpenings([]);
+      return;
+    }
+    const abort = new AbortController();
+    api(endpoint(session, "/openings"), session, { signal: abort.signal })
+      .then((response) =>
+        response.json() as Promise<{
+          mask_revision: number;
+          openings: HostedOpening[];
+        }>,
+      )
+      .then((data) => {
+        if (!abort.signal.aborted) setOpenings(data.openings);
+      })
+      .catch((e) => {
+        if (!abort.signal.aborted) setError((e as Error).message);
+      });
+    return () => abort.abort();
   }, [session, completed]);
   function reset() {
     generation.current++;
@@ -220,12 +250,34 @@ export function ProcessingWorkflow() {
                 {job.vertical_dimensions?.window_sill_height.toFixed(2)} m,
                 window head{" "}
                 {job.vertical_dimensions?.window_head_height.toFixed(2)} m.
+                {job.vertical_dimensions &&
+                  " Window structural height " +
+                    (
+                      job.vertical_dimensions.window_head_height -
+                      job.vertical_dimensions.window_sill_height
+                    ).toFixed(2) +
+                    " m; clear height between rails " +
+                    (
+                      job.vertical_dimensions.window_head_height -
+                      job.vertical_dimensions.window_sill_height -
+                      0.07
+                    ).toFixed(2) +
+                    " m."}
                 {Object.keys(job.opening_overrides || {}).length > 0 &&
                   " Per-opening overrides: " +
                     Object.keys(job.opening_overrides).length +
                     "."}
+                {" Plan-level explicit values: " +
+                  (job.vertical_dimensions_explicit?.join(", ") || "none") +
+                  ". Remaining elevations use legacy defaults."}
               </p>
-              {mesh && <Model3DViewer url={mesh} />}
+              {mesh && (
+                <Model3DViewer
+                  url={mesh}
+                  openings={openings}
+                  job={job}
+                />
+              )}
               <div className="controls">
                 <button onClick={() => download("glb")}>Download GLB</button>
                 <button onClick={() => download("obj")}>Download OBJ</button>

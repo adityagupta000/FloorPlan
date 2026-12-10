@@ -96,6 +96,14 @@ def main():
                 from playwright.sync_api import expect
 
                 expect(button).to_be_enabled()
+                page.get_by_label("Fitted outline").check()
+                expect(
+                    page.get_by_text("Fitted outline from saved mask revision 1")
+                ).to_be_visible()
+                assert page.evaluate(
+                    "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+                )
+                page.get_by_label("Saved labels").check()
                 opening_selector = page.get_by_label("Hosted opening to override")
                 first_window_option = page.locator(
                     'select[aria-label="Hosted opening to override"] option'
@@ -135,6 +143,10 @@ def main():
                     )
                 ).to_be_visible()
                 expect(button).to_be_enabled()
+                page.get_by_label("Fitted outline").check()
+                expect(
+                    page.get_by_text("Fitted outline from saved mask revision 2")
+                ).to_be_visible()
 
                 with store.connection() as conn:
                     row = conn.execute(
@@ -224,6 +236,20 @@ def main():
                     )
                     assert imported.geometry
                     assert np.isfinite(imported.bounds).all()
+                page.get_by_role("button", name="Top-down").click()
+                page.get_by_role("button", name="Opening front").click()
+                if page.get_by_label("Opening for front view").count():
+                    page.get_by_label("Opening for front view").first.select_option(
+                        index=0
+                    )
+                preview_canvas = page.locator(
+                    '[aria-label="3D model preview"][aria-busy="false"] canvas'
+                )
+                preview_canvas.wait_for()
+                preview_canvas.press("ArrowRight")
+                assert page.evaluate(
+                    "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+                )
                 page.locator('[aria-label="3D model preview"][aria-busy="false"] canvas').wait_for()
                 assert not errors, errors
                 browser.close()

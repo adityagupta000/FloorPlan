@@ -18,6 +18,11 @@ from .obj_generator import (
     DEFAULT_WINDOW_HEAD_HEIGHT_M,
     DEFAULT_WINDOW_SILL_HEIGHT_M,
     hosted_openings,
+    hosted_openings_from_shapes,
+    detached_openings_from_shapes,
+    fitted_outline_from_shapes,
+    fit_boundaries,
+    footprints,
     normalize_vertical_inputs,
 )
 
@@ -119,6 +124,11 @@ def create_app(config=None):
             )
             if params
             else None,
+            scale_m_per_px=(
+                calibration(params["calibration"], row["width"], row["height"])
+                if params
+                else None
+            ),
             vertical_dimensions=(
                 {
                     "wall_height": DEFAULT_WALL_HEIGHT_M,
@@ -129,6 +139,11 @@ def create_app(config=None):
                 }
                 if params
                 else None
+            ),
+            vertical_dimensions_explicit=(
+                sorted(params.get("vertical_dimensions", {}).keys())
+                if params
+                else []
             ),
             opening_overrides=(
                 params.get("opening_overrides", {}) if params else {}
@@ -193,19 +208,26 @@ def create_app(config=None):
     def get_openings(job):
         with store.connection() as conn:
             row = owner(conn, job)
-            if row["state"] != "review" or row["mask_revision"] is None:
+            if row["state"] not in ("review", "completed") or row["mask_revision"] is None:
                 raise Problem("state_conflict", 409)
             revision = row["mask_revision"]
             path = store.path(conn, row, "labels")
             width, height = row["width"], row["height"]
-        openings = hosted_openings(
-            read_mask(path, (width, height)), revision
-        )
+        labels = read_mask(path, (width, height))
+        shapes = fit_boundaries(labels, footprints(labels))
+        openings = hosted_openings_from_shapes(shapes, revision)
+        detached = detached_openings_from_shapes(shapes, revision)
+        outline = fitted_outline_from_shapes(shapes)
         with store.connection() as conn:
             current = owner(conn, job)
-            if current["state"] != "review" or current["mask_revision"] != revision:
+            if current["state"] not in ("review", "completed") or current["mask_revision"] != revision:
                 raise Problem("revision_conflict", 409)
-        return jsonify(mask_revision=revision, openings=openings)
+        return jsonify(
+            mask_revision=revision,
+            openings=openings,
+            detached_openings=detached,
+            fitted_outline=outline,
+        )
 
     @app.post(prefix + "/jobs/<job>/<stage>")
     def enqueue(job, stage):
