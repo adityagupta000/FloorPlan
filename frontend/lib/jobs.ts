@@ -10,8 +10,52 @@ export type Job = {
   error_code: string | null;
   warnings: string[];
   scale_mode: string | null;
+  scale_m_per_px: number | null;
+  vertical_dimensions: {
+    wall_height: number;
+    door_head_height: number;
+    window_sill_height: number;
+    window_head_height: number;
+  } | null;
+  vertical_dimensions_explicit: string[];
+  opening_overrides: Record<string, Record<string, number>>;
 };
 export type Session = { id: string; token: string };
+export type HostedOpening = {
+  opening_id: string;
+  kind: "door" | "window";
+  width_px: number;
+  depth_px: number;
+  axis: [number, number];
+  center: [number, number];
+};
+export type OpeningCache = {
+  job_id: string;
+  mask_revision: number;
+  openings: HostedOpening[];
+};
+export type DetachedOpening = {
+  opening_id: string;
+  kind: "door" | "window";
+  center: [number, number];
+  bounds: [number, number, number, number];
+};
+export type FittedPolygon = {
+  exterior: [number, number][];
+  interiors: [number, number][][];
+};
+export type FittedOutline = {
+  class_id: number;
+  polygons: FittedPolygon[];
+};
+export type ElevationInputs = {
+  vertical_unit?: string;
+  dimensions?: Record<string, number>;
+  opening_overrides?: {
+    opening_id: string;
+    dimensions: Record<string, number>;
+  }[];
+};
 export const base = "/api/v1/jobs";
 export class ApiError extends Error {
   constructor(

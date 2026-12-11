@@ -8,6 +8,11 @@ import {
   encodeMask,
   palette,
   classes,
+  HostedOpening,
+  OpeningCache,
+  DetachedOpening,
+  FittedOutline,
+  ElevationInputs,
 } from "@/lib/jobs";
 type Point = [number, number];
 export type Calibration = {
@@ -16,17 +21,31 @@ export type Calibration = {
   distance: number;
   unit: string;
 };
+export type ReviewValues = { calibration: Calibration | null } & ElevationInputs;
+const distanceFactors: Record<string, number> = {
+  m: 1,
+  cm: 0.01,
+  ft: 0.3048,
+};
+const verticalFactors: Record<string, number> = {
+  m: 1,
+  cm: 0.01,
+  mm: 0.001,
+  ft: 0.3048,
+};
 export function Review({
   job,
   session,
   update,
   generate,
+  cacheOpenings,
   busy,
 }: {
   job: Job;
   session: Session;
   update: (j: Job) => void;
-  generate: (v: Calibration | null) => void;
+  generate: (v: ReviewValues) => void;
+  cacheOpenings: (data: OpeningCache) => void;
   busy: boolean;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null),
@@ -38,6 +57,25 @@ export function Review({
   const [points, setPoints] = useState<Point[]>([]),
     [distance, setDistance] = useState(""),
     [unit, setUnit] = useState("m");
+  const [openings, setOpenings] = useState<HostedOpening[]>([]);
+  const [detachedOpenings, setDetachedOpenings] = useState<DetachedOpening[]>([]);
+  const [fittedOutline, setFittedOutline] = useState<FittedOutline[]>([]);
+  const [outlineRevision, setOutlineRevision] = useState<number | null>(null);
+  const [outlineView, setOutlineView] = useState<"labels" | "outline">("labels");
+  const [locatedDetached, setLocatedDetached] = useState("");
+  const [selectedOpening, setSelectedOpening] = useState("");
+  const [verticalUnit, setVerticalUnit] = useState("m");
+  const [dimensions, setDimensions] = useState({
+    wall_height: "",
+    door_head_height: "",
+    window_sill_height: "",
+    window_head_height: "",
+  });
+  const [overrides, setOverrides] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [revisionNotice, setRevisionNotice] = useState("");
+  const previousMaskRevision = useRef(job.mask_revision);
   const [source, setSource] = useState(""),
     [overlay, setOverlay] = useState(true),
     [error, setError] = useState(""),
@@ -58,6 +96,54 @@ export function Review({
     }
     ctx.putImageData(frame, 0, 0);
   }
+  function paintOutline() {
+    const ctx = canvas.current?.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    const colors: Record<number, string> = {
+      1: "#111827",
+      2: "#ef4444",
+      3: "#06b6d4",
+      4: "#d6a86b",
+    };
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    ctx.lineJoin = "round";
+    for (const group of fittedOutline) {
+      ctx.strokeStyle = colors[group.class_id] || "#22c55e";
+      ctx.fillStyle =
+        group.class_id === 1
+          ? "rgba(17,24,39,0.10)"
+          : group.class_id === 4
+            ? "rgba(214,168,107,0.10)"
+            : "rgba(0,0,0,0)";
+      for (const polygon of group.polygons) {
+        ctx.beginPath();
+        const exterior = polygon.exterior;
+        exterior.forEach(([x, y], index) => {
+          const cx = x + 0.5;
+          const cy = y + 0.5;
+          if (index === 0) ctx.moveTo(cx, cy);
+          else ctx.lineTo(cx, cy);
+        });
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        for (const hole of polygon.interiors) {
+          ctx.beginPath();
+          hole.forEach(([x, y], index) => {
+            const cx = x + 0.5;
+            const cy = y + 0.5;
+            if (index === 0) ctx.moveTo(cx, cy);
+            else ctx.lineTo(cx, cy);
+          });
+          ctx.closePath();
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  }
   useEffect(() => {
     const abort = new AbortController();
     let url = "";
@@ -69,7 +155,20 @@ export function Review({
             signal: abort.signal,
           })
         ).blob();
-      const [src, raw] = await Promise.all([get("source"), get("labels")]);
+      const [src, raw, openingResponse] = await Promise.all([
+        get("source"),
+        get("labels"),
+        api(endpoint(session, "/openings"), session, {
+          signal: abort.signal,
+        }).then((response) => response.json() as Promise<{
+          mask_revision: number;
+          openings: HostedOpening[];
+          detached_openings: DetachedOpening[];
+          fitted_outline: FittedOutline[];
+        }>),
+      ]);
+      if (openingResponse.mask_revision !== job.mask_revision)
+        throw new Error("Opening list belongs to a different mask revision");
       const bmp = await createImageBitmap(raw, {
         colorSpaceConversion: "none",
       });
@@ -85,7 +184,16 @@ export function Review({
       if (data.some((x) => x > 4)) throw new Error("Invalid label image");
       labels.current = data;
       undo.current = null;
-      paint(data);
+      if (outlineView === "labels") paint(data);
+      setOpenings(openingResponse.openings);
+      setDetachedOpenings(openingResponse.detached_openings);
+      setFittedOutline(openingResponse.fitted_outline);
+      setOutlineRevision(openingResponse.mask_revision);
+      cacheOpenings({
+        job_id: job.job_id,
+        mask_revision: openingResponse.mask_revision,
+        openings: openingResponse.openings,
+      });
       url = URL.createObjectURL(src);
       setSource(url);
       setReady(true);
@@ -97,7 +205,21 @@ export function Review({
       abort.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [session, job.mask_revision, w, h]);
+  }, [session, job.job_id, job.mask_revision, w, h, cacheOpenings]);
+  useEffect(() => {
+    if (previousMaskRevision.current !== job.mask_revision) {
+      setOverrides({});
+      setSelectedOpening("");
+      setRevisionNotice(
+        "The mask revision changed. Per-opening overrides were cleared; review the new opening list and reapply any that still apply.",
+      );
+      previousMaskRevision.current = job.mask_revision;
+    }
+  }, [job.mask_revision]);
+  useEffect(() => {
+    if (outlineView === "outline") paintOutline();
+    else if (labels.current) paint(labels.current);
+  }, [outlineView, fittedOutline, w, h]);
   function point(e: React.PointerEvent<HTMLCanvasElement>): Point {
     const rect = e.currentTarget.getBoundingClientRect();
     return [
@@ -153,22 +275,110 @@ export function Review({
     points.length === 2
       ? { a: points[0], b: points[1], unit, distance: Number(distance) }
       : null;
+  const calibrated =
+    Boolean(cal) &&
+    Number.isFinite(cal!.distance) &&
+    cal!.distance > 0 &&
+    Math.hypot(cal!.b[0] - cal!.a[0], cal!.b[1] - cal!.a[1]) > 0;
+  const planScale = calibrated
+    ? (cal!.distance * distanceFactors[cal!.unit]) /
+      Math.hypot(cal!.b[0] - cal!.a[0], cal!.b[1] - cal!.a[1])
+    : 5.12 / Math.max(w, h);
+  const selected = openings.find((opening) => opening.opening_id === selectedOpening);
+  const selectedOverride = selected ? overrides[selected.opening_id] || {} : {};
+  const verticalFactor = verticalFactors[verticalUnit];
+  const defaultInUnit = (metres: number) =>
+    Number((metres / verticalFactor).toPrecision(6)).toString();
+  const inMetres = (value: string, fallback: number) =>
+    value.trim() ? Number(value) * verticalFactor : fallback;
+  const effectiveWindowSill = selected?.kind === "window"
+    ? inMetres(
+        selectedOverride.window_sill_height || dimensions.window_sill_height,
+        0.85,
+      )
+    : 0;
+  const effectiveWindowHead = selected?.kind === "window"
+    ? inMetres(
+        selectedOverride.window_head_height || dimensions.window_head_height,
+        2.05,
+      )
+    : 0;
+  const effectiveDoorHead = selected?.kind === "door"
+    ? inMetres(
+        selectedOverride.door_head_height || dimensions.door_head_height,
+        2.05,
+      )
+    : 0;
+  const selectedWidth = selected ? selected.width_px * planScale : 0;
+  function submit() {
+    const verticalDimensions: Record<string, number> = {};
+    for (const [key, value] of Object.entries(dimensions))
+      if (value.trim()) verticalDimensions[key] = Number(value);
+    const openingOverrides = Object.entries(overrides).flatMap(
+      ([opening_id, values]) => {
+        const openingDimensions: Record<string, number> = {};
+        for (const [key, value] of Object.entries(values))
+          if (value.trim()) openingDimensions[key] = Number(value);
+        return Object.keys(openingDimensions).length
+          ? [{ opening_id, dimensions: openingDimensions }]
+          : [];
+      },
+    );
+    const request: ReviewValues = { calibration: cal };
+    if (Object.keys(verticalDimensions).length || openingOverrides.length) {
+      request.vertical_unit = verticalUnit;
+      if (Object.keys(verticalDimensions).length)
+        request.dimensions = verticalDimensions;
+      if (openingOverrides.length)
+        request.opening_overrides = openingOverrides;
+    }
+    generate(request);
+  }
   return (
     <fieldset disabled={busy || saving}>
       <legend>Review segmentation</legend>
       <p>
-        Inspect the predicted labels before generating geometry. Wall and
-        opening heights are assumed.
+        Inspect the predicted labels before generating geometry. Vertical
+        measurements are from finished floor level.
       </p>
       <div className="controls">
         <label>
           Tool{" "}
-          <select value={mode} onChange={(e) => setMode(e.target.value)}>
+          <select
+            value={mode}
+            onChange={(e) => {
+              setMode(e.target.value);
+              if (e.target.value !== "inspect") setOutlineView("labels");
+            }}
+          >
             <option value="inspect">Inspect</option>
             <option value="brush">Correct labels</option>
             <option value="scale">Set scale</option>
           </select>
         </label>
+        <fieldset className="outline-switch" aria-label="Review overlay">
+          <legend>Review overlay</legend>
+          <label>
+            <input
+              type="radio"
+              name="review-overlay"
+              value="labels"
+              checked={outlineView === "labels"}
+              onChange={() => setOutlineView("labels")}
+            />{" "}
+            Saved labels
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="review-overlay"
+              value="outline"
+              checked={outlineView === "outline"}
+              onChange={() => setOutlineView("outline")}
+            />{" "}
+            Fitted outline
+          </label>
+        </fieldset>
         <label>
           <input
             type="checkbox"
@@ -198,7 +408,7 @@ export function Review({
           height={h}
           aria-label="Segmentation and calibration canvas"
           style={{
-            opacity: overlay ? 0.68 : 0,
+            opacity: outlineView === "outline" ? 1 : overlay ? 0.68 : 0,
             touchAction: mode === "inspect" ? "auto" : "none",
           }}
           onPointerDown={(e) => {
@@ -235,6 +445,23 @@ export function Review({
             {i + 1}
           </span>
         ))}
+        {locatedDetached && (() => {
+          const detached = detachedOpenings.find(
+            (opening) => opening.opening_id === locatedDetached,
+          );
+          if (!detached) return null;
+          return (
+            <span
+              className="marker detached-marker"
+              style={{
+                left: (100 * (detached.center[0] + 0.5)) / w + "%",
+                top: (100 * (detached.center[1] + 0.5)) / h + "%",
+              }}
+            >
+              !
+            </span>
+          );
+        })()}
       </div>
       <div className="controls">
         {classes.map((c, i) => (
@@ -260,6 +487,18 @@ export function Review({
             Undo last stroke
           </button>
         </div>
+      )}
+      {dirty && outlineRevision !== null && (
+        <p role="status">
+          Unsaved brush edits are not included. The fitted outline represents
+          saved mask revision {outlineRevision}.
+        </p>
+      )}
+      {!dirty && outlineView === "outline" && outlineRevision !== null && (
+        <p>
+          Fitted outline from saved mask revision {outlineRevision}. It reflects
+          accepted local boundary fits and retains any fallback edges.
+        </p>
       )}
       {(mode === "scale" || points.length > 0) && (
         <div className="controls">
@@ -291,6 +530,280 @@ export function Review({
           ? "Reference points selected: " + points.length
           : "Plan dimensions will be estimated."}
       </p>
+      <section aria-label="Vertical dimensions">
+        <h3>Vertical dimensions</h3>
+        <label>
+          Measurement unit{" "}
+          <select
+            aria-label="Vertical measurement unit"
+            value={verticalUnit}
+            onChange={(e) => setVerticalUnit(e.target.value)}
+          >
+            {["m", "cm", "mm", "ft"].map((value) => (
+              <option key={value}>{value}</option>
+            ))}
+          </select>
+        </label>
+        <div className="controls">
+          <label>
+            Wall height above finished floor ({verticalUnit})
+            <input
+              aria-label="Wall height"
+              type="number"
+              min="0"
+              step="any"
+              value={dimensions.wall_height}
+              placeholder={
+                "Default " + defaultInUnit(2.5) + " " + verticalUnit
+              }
+              onChange={(e) =>
+                setDimensions((old) => ({
+                  ...old,
+                  wall_height: e.target.value,
+                }))
+              }
+            />
+          </label>
+          <label>
+            Default door head height above finished floor ({verticalUnit})
+            <input
+              aria-label="Default door head height"
+              type="number"
+              min="0"
+              step="any"
+              value={dimensions.door_head_height}
+              placeholder={
+                "Default " + defaultInUnit(2.05) + " " + verticalUnit
+              }
+              onChange={(e) =>
+                setDimensions((old) => ({
+                  ...old,
+                  door_head_height: e.target.value,
+                }))
+              }
+            />
+          </label>
+          <label>
+            Default window sill height above finished floor ({verticalUnit})
+            <input
+              aria-label="Default window sill height"
+              type="number"
+              min="0"
+              step="any"
+              value={dimensions.window_sill_height}
+              placeholder={
+                "Default " + defaultInUnit(0.85) + " " + verticalUnit
+              }
+              onChange={(e) =>
+                setDimensions((old) => ({
+                  ...old,
+                  window_sill_height: e.target.value,
+                }))
+              }
+            />
+          </label>
+          <label>
+            Default window head height above finished floor ({verticalUnit})
+            <input
+              aria-label="Default window head height"
+              type="number"
+              min="0"
+              step="any"
+              value={dimensions.window_head_height}
+              placeholder={
+                "Default " + defaultInUnit(2.05) + " " + verticalUnit
+              }
+              onChange={(e) =>
+                setDimensions((old) => ({
+                  ...old,
+                  window_head_height: e.target.value,
+                }))
+              }
+            />
+          </label>
+        </div>
+        <p>
+          Blank values use the existing defaults: wall 2.50 m, door head 2.05
+          m, window sill 0.85 m, window head 2.05 m. Window structural height
+          is head minus sill; the clear opening is reduced by the two 35 mm
+          rails. Opening width and plan scale are unchanged by height inputs.
+        </p>
+        {detachedOpenings.length > 0 && (
+          <div className="controls">
+            <label>
+              Detached opening warning{" "}
+              <select
+                aria-label="Detached opening warning"
+                value={locatedDetached}
+                onChange={(e) => {
+                  setLocatedDetached(e.target.value);
+                  setOutlineView("outline");
+                }}
+              >
+                <option value="">Select a detached opening</option>
+                {detachedOpenings.map((opening) => (
+                  <option key={opening.opening_id} value={opening.opening_id}>
+                    {opening.kind} — omitted from the generated mesh
+                  </option>
+                ))}
+              </select>
+            </label>
+            {locatedDetached && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setOutlineView("labels");
+                  setLocatedDetached("");
+                  setMode("brush");
+                }}
+              >
+                Return to review and brush
+              </button>
+            )}
+          </div>
+        )}
+        {openings.length > 0 && (
+          <>
+            <p>
+              Fitted opening widths use the {calibrated ? "calibrated" : "estimated"}{" "}
+              plan scale.
+            </p>
+            <label>
+              Hosted opening to override{" "}
+              <select
+                aria-label="Hosted opening to override"
+                value={selectedOpening}
+                onChange={(e) => setSelectedOpening(e.target.value)}
+              >
+                <option value="">Select an opening</option>
+                {openings.map((opening, index) => {
+                  const ordinal =
+                    openings
+                      .slice(0, index + 1)
+                      .filter((item) => item.kind === opening.kind).length;
+                  return (
+                    <option key={opening.opening_id} value={opening.opening_id}>
+                      {opening.kind === "door" ? "Door" : "Window"} {ordinal} —{" "}
+                      {(opening.width_px * planScale).toFixed(3)} m
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+          </>
+        )}
+        {selected?.kind === "door" && (
+          <>
+            <label>
+              Door head height above finished floor for this opening ({verticalUnit})
+              <input
+                aria-label="Selected door head height"
+                type="number"
+                min="0"
+                step="any"
+                value={selectedOverride.door_head_height || ""}
+                placeholder={
+                  "Inherit " +
+                  (dimensions.door_head_height || defaultInUnit(2.05)) +
+                  " " +
+                  verticalUnit
+                }
+                onChange={(e) =>
+                  setOverrides((old) => ({
+                    ...old,
+                    [selected.opening_id]: {
+                      ...old[selected.opening_id],
+                      door_head_height: e.target.value,
+                    },
+                  }))
+                }
+              />
+            </label>
+            <p>
+              Fitted width: {selectedWidth.toFixed(3)} m (
+              {calibrated ? "calibrated" : "estimated"} scale). Door structural
+              height is {effectiveDoorHead.toFixed(3)} m from finished floor.
+              A square opening needs matching width and height.
+            </p>
+          </>
+        )}
+        {selected?.kind === "window" && (
+          <>
+            <div className="controls">
+              <label>
+                Window sill height above finished floor for this opening ({verticalUnit})
+                <input
+                  aria-label="Selected window sill height"
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={selectedOverride.window_sill_height || ""}
+                  placeholder={
+                    "Inherit " +
+                    (dimensions.window_sill_height || defaultInUnit(0.85)) +
+                    " " +
+                    verticalUnit
+                  }
+                  onChange={(e) =>
+                    setOverrides((old) => ({
+                      ...old,
+                      [selected.opening_id]: {
+                        ...old[selected.opening_id],
+                        window_sill_height: e.target.value,
+                      },
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                Window structural head height above finished floor ({verticalUnit})
+                <input
+                  aria-label="Selected window head height"
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={selectedOverride.window_head_height || ""}
+                  placeholder={
+                    "Inherit " +
+                    (dimensions.window_head_height || defaultInUnit(2.05)) +
+                    " " +
+                    verticalUnit
+                  }
+                  onChange={(e) =>
+                    setOverrides((old) => ({
+                      ...old,
+                      [selected.opening_id]: {
+                        ...old[selected.opening_id],
+                        window_head_height: e.target.value,
+                      },
+                    }))
+                  }
+                />
+              </label>
+            </div>
+            <p>
+              Structural window height (head − sill):{" "}
+              {(effectiveWindowHead - effectiveWindowSill).toFixed(3)} m.
+              Clear opening between rails:{" "}
+              {(
+                effectiveWindowHead -
+                effectiveWindowSill -
+                2 * 0.035
+              ).toFixed(3)}{" "}
+              m.
+              {Math.abs(
+                effectiveWindowHead -
+                  effectiveWindowSill -
+                  selectedWidth,
+              ) <= 0.0001
+                ? " Structural opening is square."
+                : " To make it square, set structural height equal to width."}
+            </p>
+          </>
+        )}
+        {revisionNotice && <p role="status">{revisionNotice}</p>}
+      </section>
       {error && <p role="alert">{error}</p>}
       <button
         disabled={
@@ -299,7 +812,7 @@ export function Review({
           points.length === 1 ||
           Boolean(cal && !(cal.distance > 0))
         }
-        onClick={() => generate(cal)}
+        onClick={submit}
       >
         Confirm review and generate
       </button>

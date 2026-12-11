@@ -1,7 +1,16 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, api, base, endpoint, Job, Session } from "@/lib/jobs";
-import { Review, Calibration } from "./workflow/review";
+import {
+  ApiError,
+  api,
+  base,
+  endpoint,
+  HostedOpening,
+  Job,
+  OpeningCache,
+  Session,
+} from "@/lib/jobs";
+import { Review, ReviewValues } from "./workflow/review";
 import { Model3DViewer } from "./model-3d-viewer";
 import { StepIndicator } from "./workflow/step-indicator";
 export type WorkflowStep = 1 | 2 | 3 | 4;
@@ -12,7 +21,9 @@ export function ProcessingWorkflow() {
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [mesh, setMesh] = useState(""),
-    [source, setSource] = useState("");
+    [source, setSource] = useState(""),
+    [openings, setOpenings] = useState<HostedOpening[]>([]),
+    [openingCache, setOpeningCache] = useState<OpeningCache | null>(null);
   const generation = useRef(0);
   const pending = Boolean(job && /_(queued|running)$/.test(job.state));
   useEffect(() => {
@@ -78,6 +89,44 @@ export function ProcessingWorkflow() {
       if (url) URL.revokeObjectURL(url);
     };
   }, [session, completed]);
+  const maskRevision = job?.mask_revision;
+  useEffect(() => {
+    if (!session || !job || !completed || maskRevision == null) {
+      setOpenings([]);
+      return;
+    }
+    if (
+      openingCache?.job_id === session.id &&
+      openingCache.mask_revision === maskRevision
+    ) {
+      setOpenings(openingCache.openings);
+      return;
+    }
+    const abort = new AbortController();
+    api(endpoint(session, "/openings"), session, { signal: abort.signal })
+      .then((response) =>
+        response.json() as Promise<{
+          mask_revision: number;
+          openings: HostedOpening[];
+        }>,
+      )
+      .then((data) => {
+        if (data.mask_revision !== maskRevision)
+          throw new Error("Opening list belongs to a different mask revision");
+        if (!abort.signal.aborted) {
+          setOpenings(data.openings);
+          setOpeningCache({
+            job_id: session.id,
+            mask_revision: data.mask_revision,
+            openings: data.openings,
+          });
+        }
+      })
+      .catch((e) => {
+        if (!abort.signal.aborted) setError((e as Error).message);
+      });
+    return () => abort.abort();
+  }, [session, completed, maskRevision, openingCache]);
   function reset() {
     generation.current++;
     setSession(null);
@@ -86,11 +135,13 @@ export function ProcessingWorkflow() {
     setError("");
     setMesh("");
     setSource("");
+    setOpenings([]);
+    setOpeningCache(null);
     setBusy(false);
   }
   async function action(
     stage: "upload" | "segment" | "geometry",
-    cal: Calibration | null = null,
+    geometry: ReviewValues | null = null,
   ) {
     const current = generation.current;
     setBusy(true);
@@ -113,7 +164,16 @@ export function ProcessingWorkflow() {
               : {
                   mask_revision: job?.mask_revision,
                   review_confirmed: true,
-                  calibration: cal,
+                  calibration: geometry?.calibration ?? null,
+                  ...(geometry?.vertical_unit
+                    ? { vertical_unit: geometry.vertical_unit }
+                    : {}),
+                  ...(geometry?.dimensions
+                    ? { dimensions: geometry.dimensions }
+                    : {}),
+                  ...(geometry?.opening_overrides
+                    ? { opening_overrides: geometry.opening_overrides }
+                    : {}),
                 },
           ),
         });
@@ -196,15 +256,50 @@ export function ProcessingWorkflow() {
               job={job}
               session={session}
               update={setJob}
+              cacheOpenings={setOpeningCache}
               busy={busy}
-              generate={(cal) => action("geometry", cal)}
+              generate={(values) => action("geometry", values)}
             />
           )}
           {completed && (
             <>
               <h2>Your model</h2>
-              <p>Plan scale: {job.scale_mode}. Heights are assumed.</p>
-              {mesh && <Model3DViewer url={mesh} />}
+              <p>
+                Plan scale: {job.scale_mode}. Vertical dimensions from finished
+                floor: wall {job.vertical_dimensions?.wall_height.toFixed(2)} m,
+                door head {job.vertical_dimensions?.door_head_height.toFixed(2)}{" "}
+                m, window sill{" "}
+                {job.vertical_dimensions?.window_sill_height.toFixed(2)} m,
+                window head{" "}
+                {job.vertical_dimensions?.window_head_height.toFixed(2)} m.
+                {job.vertical_dimensions &&
+                  " Window structural height " +
+                    (
+                      job.vertical_dimensions.window_head_height -
+                      job.vertical_dimensions.window_sill_height
+                    ).toFixed(2) +
+                    " m; clear height between rails " +
+                    (
+                      job.vertical_dimensions.window_head_height -
+                      job.vertical_dimensions.window_sill_height -
+                      0.07
+                    ).toFixed(2) +
+                    " m."}
+                {Object.keys(job.opening_overrides || {}).length > 0 &&
+                  " Per-opening overrides: " +
+                    Object.keys(job.opening_overrides).length +
+                    "."}
+                {" Plan-level explicit values: " +
+                  (job.vertical_dimensions_explicit?.join(", ") || "none") +
+                  ". Remaining elevations use legacy defaults."}
+              </p>
+              {mesh && (
+                <Model3DViewer
+                  url={mesh}
+                  openings={openings}
+                  job={job}
+                />
+              )}
               <div className="controls">
                 <button onClick={() => download("glb")}>Download GLB</button>
                 <button onClick={() => download("obj")}>Download OBJ</button>

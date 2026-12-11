@@ -12,6 +12,19 @@ from werkzeug.exceptions import HTTPException
 from .config import Settings
 from .images import Problem, decode_upload, read_mask, render_labels
 from .jobs import Store, calibration, digest, now
+from .obj_generator import (
+    DEFAULT_DOOR_HEAD_HEIGHT_M,
+    DEFAULT_WALL_HEIGHT_M,
+    DEFAULT_WINDOW_HEAD_HEIGHT_M,
+    DEFAULT_WINDOW_SILL_HEIGHT_M,
+    hosted_openings,
+    hosted_openings_from_shapes,
+    detached_openings_from_shapes,
+    fitted_outline_from_shapes,
+    fit_boundaries,
+    footprints,
+    normalize_vertical_inputs,
+)
 
 
 def create_app(config=None):
@@ -84,6 +97,7 @@ def create_app(config=None):
         return row
 
     def status(conn, row):
+        params = json.loads(row["params"]) if row["params"] else None
         kinds = [
             r[0]
             for r in conn.execute(
@@ -105,11 +119,35 @@ def create_app(config=None):
             suitability="needs_review" if row["mask_revision"] else None,
             scale_mode=(
                 "calibrated"
-                if json.loads(row["params"])["calibration"]
+                if params["calibration"]
                 else "estimated"
             )
-            if row["params"]
+            if params
             else None,
+            scale_m_per_px=(
+                calibration(params["calibration"], row["width"], row["height"])
+                if params
+                else None
+            ),
+            vertical_dimensions=(
+                {
+                    "wall_height": DEFAULT_WALL_HEIGHT_M,
+                    "door_head_height": DEFAULT_DOOR_HEAD_HEIGHT_M,
+                    "window_sill_height": DEFAULT_WINDOW_SILL_HEIGHT_M,
+                    "window_head_height": DEFAULT_WINDOW_HEAD_HEIGHT_M,
+                    **params.get("vertical_dimensions", {}),
+                }
+                if params
+                else None
+            ),
+            vertical_dimensions_explicit=(
+                sorted(params.get("vertical_dimensions", {}).keys())
+                if params
+                else []
+            ),
+            opening_overrides=(
+                params.get("opening_overrides", {}) if params else {}
+            ),
         )
 
     @app.get(prefix + "/health/live")
@@ -166,37 +204,119 @@ def create_app(config=None):
         with store.connection() as conn:
             return jsonify(status(conn, owner(conn, job)))
 
+    @app.get(prefix + "/jobs/<job>/openings")
+    def get_openings(job):
+        with store.connection() as conn:
+            row = owner(conn, job)
+            if row["state"] not in ("review", "completed") or row["mask_revision"] is None:
+                raise Problem("state_conflict", 409)
+            revision = row["mask_revision"]
+            path = store.path(conn, row, "labels")
+            width, height = row["width"], row["height"]
+        labels = read_mask(path, (width, height))
+        shapes = fit_boundaries(labels, footprints(labels))
+        openings = hosted_openings_from_shapes(shapes, revision)
+        detached = detached_openings_from_shapes(shapes, revision)
+        outline = fitted_outline_from_shapes(shapes)
+        with store.connection() as conn:
+            current = owner(conn, job)
+            if current["state"] not in ("review", "completed") or current["mask_revision"] != revision:
+                raise Problem("revision_conflict", 409)
+        return jsonify(
+            mask_revision=revision,
+            openings=openings,
+            detached_openings=detached,
+            fitted_outline=outline,
+        )
+
     @app.post(prefix + "/jobs/<job>/<stage>")
     def enqueue(job, stage):
         if stage not in ("segment", "geometry"):
             raise Problem("not_found", 404)
+        if request.content_length is None or request.content_length > 8192:
+            raise Problem("body_limit", 413)
+        body = request.get_json()
+        if stage == "segment":
+            with store.connection(True) as conn:
+                row = owner(conn, job)
+                if body != {}:
+                    raise Problem("invalid_command")
+                params = None
+                expected = "uploaded"
+                if row["state"] == expected:
+                    conn.execute(
+                        "UPDATE jobs SET state=?, revision=revision+1, params=? WHERE id=?",
+                        (stage + "_queued", params, job),
+                    )
+                elif row["state"] in (stage + "_queued", stage + "_running"):
+                    pass
+                elif row["state"] in (
+                    "review",
+                    "geometry_queued",
+                    "geometry_running",
+                    "completed",
+                ):
+                    return jsonify(status(conn, row))
+                else:
+                    raise Problem("state_conflict", 409)
+                return jsonify(status(conn, owner(conn, job))), 202
+
+        with store.connection() as conn:
+            row = owner(conn, job)
+        allowed_fields = {
+            "calibration",
+            "review_confirmed",
+            "mask_revision",
+            "vertical_unit",
+            "dimensions",
+            "opening_overrides",
+        }
+        if (
+            not isinstance(body, dict)
+            or set(body) - allowed_fields
+            or body.get("review_confirmed") is not True
+        ):
+            raise Problem("review_required")
+        if (
+            type(body.get("mask_revision")) is not int
+            or body["mask_revision"] != row["mask_revision"]
+        ):
+            raise Problem("revision_conflict", 409)
+        value = body.get("calibration")
+        calibration(value, row["width"], row["height"])
+        override_input = body.get("opening_overrides", [])
+        if not isinstance(override_input, list):
+            raise Problem("invalid_opening_overrides", 422)
+        openings = []
+        if override_input:
+            if row["state"] != "review":
+                raise Problem("state_conflict", 409)
+            with store.connection() as conn:
+                current = owner(conn, job)
+                if current["mask_revision"] != row["mask_revision"]:
+                    raise Problem("revision_conflict", 409)
+                path = store.path(conn, current, "labels")
+            openings = hosted_openings(
+                read_mask(path, (row["width"], row["height"])),
+                row["mask_revision"],
+            )
+        dimensions, opening_overrides = normalize_vertical_inputs(
+            body.get("vertical_unit", "m"),
+            body.get("dimensions", {}),
+            override_input,
+            openings,
+            row["mask_revision"],
+        )
+        params_dict = dict(calibration=value, mask_revision=row["mask_revision"])
+        if dimensions or opening_overrides:
+            params_dict["vertical_dimensions"] = dimensions
+            params_dict["opening_overrides"] = opening_overrides
+        params = json.dumps(params_dict, sort_keys=True, allow_nan=False)
+
         with store.connection(True) as conn:
             row = owner(conn, job)
-            if request.content_length is None or request.content_length > 8192:
-                raise Problem("body_limit", 413)
-            body = request.get_json()
-            params = None
-            if stage == "geometry":
-                if (
-                    not isinstance(body, dict)
-                    or set(body) - {"calibration", "review_confirmed", "mask_revision"}
-                    or body.get("review_confirmed") is not True
-                ):
-                    raise Problem("review_required")
-                if (
-                    type(body.get("mask_revision")) is not int
-                    or body["mask_revision"] != row["mask_revision"]
-                ):
-                    raise Problem("revision_conflict", 409)
-                value = body.get("calibration")
-                calibration(value, row["width"], row["height"])
-                params = json.dumps(
-                    dict(calibration=value, mask_revision=row["mask_revision"]),
-                    sort_keys=True,
-                    allow_nan=False,
-                )
-            elif body != {}:
-                raise Problem("invalid_command")
+            if row["mask_revision"] != body["mask_revision"]:
+                raise Problem("revision_conflict", 409)
             expected = "uploaded" if stage == "segment" else "review"
             if row["state"] == expected:
                 conn.execute(

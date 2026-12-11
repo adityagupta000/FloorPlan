@@ -23,9 +23,10 @@ Prefix all paths below with /api/v1. Multipart creation has exactly one image fi
 | ---------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | POST /jobs                         | PNG/JPEG multipart image                                                    | 201 with job_id, access_token, state=uploaded, width_px, height_px, expires_at. Independent create requests represent distinct jobs. Never automatically retry on ambiguous network failure.                                                                                     |
 | GET /jobs/{id}                     | bearer                                                                      | 200 with job_id, state, revision (job state version), mask_revision (null until ready), width_px, height_px, expires_at, available_artifacts, warnings, error_code or null. Suitability and scale_mode are included when known.                                                  |
+| GET /jobs/{id}/openings            | bearer, review state                                                        | 200 with the current mask_revision and hosted opening IDs, classes and fitted widths in source pixels. IDs are revision-scoped.                                                                                              |
 | POST /jobs/{id}/segment            | empty JSON object                                                           | 202 when queued/running. Identical replay after publication returns 200 with status; reuses results. Failed/expired jobs cannot restart implicitly.                                                                                                                              |
 | GET /jobs/{id}/artifacts/{kind}    | allowlisted kind: source, preview, glb; obj during transition/if retained   | 200 with fixed content type (image/png, model/gltf-binary or text/plain for OBJ). Private fetch as Blob. Source is sanitized, oriented RGB. Preview is a color image derived from the exact committed mask. Raw labels are internal except for the conditional editing contract. |
-| POST /jobs/{id}/geometry           | JSON with mask_revision, explicit review confirmation, optional calibration | 202 for queued/running; 200 for identical completed request. Store canonical request digest. Conflicting parameters for a queued/running/completed generation or stale revision return 409. New upload begins a new workflow.                                                    |
+| POST /jobs/{id}/geometry           | JSON with mask_revision, explicit review confirmation, optional calibration, vertical dimensions and opening overrides | 202 for queued/running; 200 for identical completed request. Store canonical request digest. Conflicting parameters for a queued/running/completed generation or stale revision return 409. New upload begins a new workflow. |
 | GET /health/live and /health/ready | no bearer; coarse output                                                    | 200 alive. Ready returns 200 only with matching schema, writable private storage, accepting API and fresh healthy worker with verified checkpoint; otherwise 503. No per-request model loading.                                                                                  |
 
 Example geometry body (the coordinates refer to the orientation-normalized source):
@@ -34,11 +35,18 @@ Example geometry body (the coordinates refer to the orientation-normalized sourc
 {
   "mask_revision": 1,
   "review_confirmed": true,
-  "calibration": { "a": [20, 40], "b": [220, 40], "distance": 4, "unit": "m" }
+  "calibration": { "a": [20, 40], "b": [220, 40], "distance": 4, "unit": "m" },
+  "vertical_unit": "cm",
+  "dimensions": { "wall_height": 300, "window_sill_height": 90 },
+  "opening_overrides": [
+    { "opening_id": "r1-window-<revision-bound-id>", "dimensions": { "window_head_height": 210 } }
+  ]
 }
 ```
 
 Null calibration explicitly selects estimated scale. Normalize approved units to metres on the server. Store the actual factor and distinguish measured planar scale from assumed vertical dimensions. Status on completion exposes scale_mode and approved output kinds. Preview/scale must always address the same mask_revision. The immutable review screen may use the private source and preview Blobs together.
+
+Vertical values are measured from finished floor level and normalized to metres before persistence. Supported input units are m, cm, mm and ft. Omitted values retain the legacy defaults: wall 2.50 m, door head 2.05 m, window sill 0.85 m and window head 2.05 m. Heads must fit below the wall top; window sill must be below its head with at least 70 mm for the two existing 35 mm rails. A later mask revision changes every hosted-opening ID. Clients clear per-opening overrides after a saved edit and require review/reselection; the API rejects stale IDs even if a caller submits the current revision.
 
 Errors have the shape `{"error":{"code":"invalid_image","message":"The image could not be decoded."},"request_id":"…"}`. Use 400 for malformed fields/JSON, 415 for unsupported or mismatched format, 413 for byte/pixel limits, 422 for decodable but unusable inputs/invalid calibration, 404 for unknown ID, missing/wrong capability or unknown artifact kind, 409 for known-but-unready artifact or illegal state, 410 for an authorized expired record while retained, 429 for client/admission quota, 503 for unavailable dependencies/service capacity, 500 for unexpected faults. Return Retry-After for temporary throttling. A worker failure after acceptance is a failed status with a safe code; polling still returns 200 for the authorized job. Terminal diagnostics stay internal.
 

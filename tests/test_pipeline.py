@@ -1,12 +1,15 @@
 import io
+import json
 import tempfile
 import unittest
+import trimesh
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 from PIL import Image
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import transform as transform_geometry, unary_union
 from backend.app import create_app
 from backend.config import Settings
 from backend.jobs import Store, calibration, now
@@ -14,9 +17,15 @@ from backend.images import read_mask, Problem
 from backend.maintenance import snapshot, cleanup
 from backend.obj_generator import (
     build_scene,
+    build_scene_from_shapes,
     export_scene,
+    fit_boundaries,
     footprints,
     host_ends,
+    hosted_openings,
+    hosted_openings_from_shapes,
+    normalize_vertical_inputs,
+    opening_to_wall_faces,
     polygons,
 )
 from backend.preprocessing import prepare, restore
@@ -41,6 +50,113 @@ def picture(fmt="PNG"):
     Image.new("RGB", (40, 24), "white").save(buf, fmt)
     buf.seek(0)
     return buf
+
+
+def opening_plan_dimensions(opening, scale):
+    coords = np.asarray(opening.minimum_rotated_rectangle.exterior.coords[:4])
+    sides = np.roll(coords, -1, axis=0) - coords
+    lengths = np.linalg.norm(sides, axis=1)
+    long = sides[np.argmax(lengths)]
+    axis = long / np.linalg.norm(long)
+    perpendicular = np.array([-axis[1], axis[0]])
+    points = np.asarray(opening.boundary.coords)
+    along = points @ axis
+    across = points @ perpendicular
+    return (along.max() - along.min()) * scale, (
+        across.max() - across.min()
+    ) * scale
+
+
+def dimensioned_window_fixture():
+    horizontal_window = box(26, 18, 38, 22)
+    door = box(60, 18, 68, 22)
+    horizontal_wall = box(10, 14, 95, 26).difference(
+        unary_union([horizontal_window, door])
+    )
+    axis = np.array([2.0, 1.0]) / np.sqrt(5.0)
+    normal = np.array([-axis[1], axis[0]])
+    start = np.array([100.0, 44.0])
+    end = start + axis * 75.0
+    wall = Polygon(
+        [
+            start - normal * 2,
+            end - normal * 2,
+            end + normal * 2,
+            start + normal * 2,
+        ]
+    )
+    window_start = start + axis * 25
+    window_end = window_start + axis * 12
+    window = Polygon(
+        [
+            window_start - normal * 2,
+            window_end - normal * 2,
+            window_end + normal * 2,
+            window_start + normal * 2,
+        ]
+    )
+    diagonal_wall = wall.difference(window)
+    windows = unary_union([horizontal_window, window])
+    walls = unary_union([horizontal_wall, diagonal_wall])
+    floor = box(0, 0, 5, 5)
+    shapes = {1: walls, 2: door, 3: windows, 4: floor}
+    return shapes, (np.array([1.0, 0.0]), axis)
+
+
+def imported_colored_vertices(data, fmt, color, center, radius):
+    imported = trimesh.load(
+        io.BytesIO(data), file_type=fmt, force="scene", process=False
+    )
+    selected = []
+    for mesh in imported.geometry.values():
+        face_colors = np.asarray(mesh.visual.face_colors)
+        if face_colors.ndim == 1:
+            face_colors = np.broadcast_to(face_colors, (len(mesh.faces), 4))
+        matches = np.all(face_colors[:, :3] == color, axis=1)
+        triangles = np.asarray(mesh.vertices)[np.asarray(mesh.faces)[matches]]
+        if not len(triangles):
+            continue
+        midpoints = triangles[:, :, (0, 2)].mean(axis=1)
+        selected.extend(
+            triangle
+            for triangle, midpoint in zip(triangles, midpoints)
+            if np.linalg.norm(midpoint - center) <= radius
+        )
+    if not selected:
+        raise AssertionError(f"No matching {fmt} geometry near {center}")
+    return np.asarray(selected).reshape(-1, 3)
+
+
+def imported_floor_wall_seam_mismatch(data, fmt, expected_seam, scale):
+    imported = trimesh.load(
+        io.BytesIO(data), file_type=fmt, force="scene", process=False
+    )
+    floor_triangles = []
+    wall_triangles = []
+    for mesh in imported.geometry.values():
+        faces = np.asarray(mesh.faces)
+        vertices = np.asarray(mesh.vertices)
+        colors = np.asarray(mesh.visual.face_colors)
+        triangles = vertices[faces]
+        at_floor = np.all(np.isclose(triangles[:, :, 1], 0.0, atol=1e-6), axis=1)
+        is_floor = np.all(colors[:, :3] == [220, 198, 158], axis=1)
+        is_wall = np.all(colors[:, :3] == [112, 117, 120], axis=1)
+        floor_triangles.extend(triangles[at_floor & is_floor])
+        wall_triangles.extend(triangles[at_floor & is_wall])
+    floor_cap = unary_union(
+        [Polygon(triangle[:, [0, 2]]) for triangle in floor_triangles]
+    )
+    wall_cap = unary_union(
+        [Polygon(triangle[:, [0, 2]]) for triangle in wall_triangles]
+    )
+    actual_seam = floor_cap.boundary.intersection(wall_cap.boundary)
+    expected_world = transform_geometry(
+        lambda x, y, z=None: (np.asarray(x) * scale, np.asarray(y) * scale),
+        expected_seam,
+    )
+    if expected_world.is_empty or actual_seam.is_empty:
+        return float("inf")
+    return expected_world.hausdorff_distance(actual_seam)
 
 
 class Pipeline(unittest.TestCase):
@@ -225,9 +341,10 @@ class Pipeline(unittest.TestCase):
             labels[y, 13 + offset:19 + offset] = 3
 
         scale = 0.1
-        shapes = footprints(labels)
+        shapes = fit_boundaries(labels)
         wall_shape, opening = shapes[1], polygons(shapes[3])[0]
         self.assertTrue(host_ends(opening, wall_shape))
+        self.assertAlmostEqual(opening.area, 120.0, places=8)
         scene, warnings = build_scene(labels, scale)
         self.assertEqual(warnings, [])
 
@@ -260,6 +377,904 @@ class Pipeline(unittest.TestCase):
                 for _, mesh in meshes
             )
         )
+
+    def test_supported_notch_is_fitted_and_intentional_offset_survives(self):
+        notch = np.full((40, 40), 4, np.uint8)
+        notch[4:36, 12:15] = 1
+        notch[19, 12] = 4
+        original_notch = footprints(notch)[1]
+        fitted_notch = fit_boundaries(notch)[1]
+        expected_straight_wall = box(11.5, 3.5, 14.5, 35.5)
+        self.assertEqual(fitted_notch.symmetric_difference(expected_straight_wall).area, 0)
+        self.assertAlmostEqual(original_notch.hausdorff_distance(fitted_notch), 1.0)
+        self.assertAlmostEqual(original_notch.area, 95.0)
+        self.assertAlmostEqual(fitted_notch.area, 96.0)
+
+        offset = np.full((40, 40), 4, np.uint8)
+        offset[4:20, 12:15] = 1
+        offset[20, 12:18] = 1
+        offset[21:36, 15:18] = 1
+        original_offset = footprints(offset)[1]
+        fitted_offset = fit_boundaries(offset)[1]
+        expected_offset = unary_union(
+            [
+                box(11.5, 3.5, 14.5, 19.5),
+                box(11.5, 19.5, 17.5, 20.5),
+                box(14.5, 20.5, 17.5, 35.5),
+            ]
+        )
+        self.assertTrue(fitted_offset.equals(expected_offset))
+        self.assertTrue(fitted_offset.equals(original_offset))
+        print(
+            "FIT notch: expected wall rectangle 3x32 px,",
+            "before_area_px2=95 after_area_px2=96 max_displacement_px=1.0",
+            "before_vertices=11 after_vertices=5",
+        )
+        print(
+            "FIT intentional offset: exact step at rows 19.5..20.5 px retained,",
+            "before_after_symmetric_difference_px2=",
+            original_offset.symmetric_difference(fitted_offset).area,
+        )
+
+    def test_local_fit_keeps_safe_tiles_when_one_candidate_is_rejected(self):
+        labels = np.full((128, 256), 4, np.uint8)
+        labels[10:16, 4:60] = 1
+        labels[10:16, 16:24] = 3
+        labels[10:16, 40:48] = 2
+        labels[10, 31] = 4
+
+        labels[10:16, 68:124] = 1
+        labels[10, 90] = 4
+
+        labels[:, 160] = 1
+        labels[20:28, 144:152] = 0
+
+        labels[6:58, 220:226] = 1
+        labels[32, 218:220] = 1
+
+        original = footprints(labels)
+        fitted = fit_boundaries(labels, original)
+
+        def vertex_count(shape):
+            return sum(
+                len(part.exterior.coords) - 1
+                + sum(len(ring.coords) - 1 for ring in part.interiors)
+                for part in polygons(shape)
+            )
+        first_tile = box(-0.5, -0.5, 63.5, 63.5)
+        second_tile = box(63.5, -0.5, 127.5, 63.5)
+        rejected_tile = box(191.5, -0.5, 255.5, 63.5)
+
+        self.assertGreater(
+            original[1].intersection(first_tile).symmetric_difference(
+                fitted[1].intersection(first_tile)
+            ).area,
+            0,
+        )
+        self.assertEqual(
+            fitted[1].intersection(second_tile).area,
+            box(67.5, 9.5, 123.5, 15.5).area,
+        )
+        self.assertTrue(
+            fitted[1].intersection(rejected_tile).equals(
+                original[1].intersection(rejected_tile)
+            )
+        )
+
+        door = polygons(fitted[2])[0]
+        window = polygons(fitted[3])[0]
+        self.assertTrue(host_ends(door, fitted[1]))
+        self.assertTrue(host_ends(window, fitted[1]))
+        self.assertEqual(opening_plan_dimensions(door, 1.0), (8.0, 6.0))
+        self.assertEqual(opening_plan_dimensions(window, 1.0), (8.0, 6.0))
+        self.assertEqual(len(polygons(fitted[4])), 2)
+        self.assertTrue(any(part.interiors for part in polygons(fitted[4])))
+        self.assertLess(vertex_count(fitted[1]), vertex_count(original[1]))
+        self.assertLess(vertex_count(fitted[4]), vertex_count(original[4]))
+
+        scene, warnings = build_scene(labels, 0.05)
+        self.assertNotIn("unattached_opening", warnings)
+        self.assertTrue(
+            all(mesh.is_watertight for mesh in scene.geometry.values())
+        )
+
+    def test_analytic_wall_rasters_measure_fitting_error(self):
+        max_angle_error = 0.0
+        max_length_error = 0.0
+        max_centerline_shift = 0.0
+        max_boundary_displacement = 0.0
+        max_relative_thickness_error = 0.0
+
+        for angle in (0, 26.565, 45, 63.435, 90):
+            radians = np.radians(angle)
+            direction = np.array([np.cos(radians), np.sin(radians)])
+            normal = np.array([-direction[1], direction[0]])
+            for thickness, offset in ((2.5, 0.15), (4.0, 0.35), (6.0, 0.6)):
+                with self.subTest(
+                    angle=angle, thickness=thickness, offset=offset
+                ):
+                    start = np.array([24.15 + offset, 28.35 - offset])
+                    length = 78.0
+                    yy, xx = np.mgrid[0:128, 0:128]
+                    relative = np.stack((xx, yy), axis=-1) - start
+                    along = relative @ direction
+                    across = relative @ normal
+                    labels = np.zeros((128, 128), np.uint8)
+                    labels[
+                        (along >= 0)
+                        & (along <= length)
+                        & (np.abs(across) <= thickness / 2)
+                    ] = 1
+
+                    raw = footprints(labels)[1]
+                    fitted = fit_boundaries(labels)[1]
+                    self.assertEqual(len(polygons(fitted)), 1)
+                    rectangle = np.asarray(
+                        fitted.minimum_rotated_rectangle.exterior.coords[:4]
+                    )
+                    sides = np.roll(rectangle, -1, axis=0) - rectangle
+                    side_lengths = np.linalg.norm(sides, axis=1)
+                    long_index = int(np.argmax(side_lengths))
+                    fitted_direction = sides[long_index] / side_lengths[long_index]
+                    fitted_angle = abs(
+                        np.degrees(
+                            np.arctan2(
+                                fitted_direction[1], fitted_direction[0]
+                            )
+                        )
+                    ) % 180
+                    fitted_angle = min(fitted_angle, 180 - fitted_angle)
+                    angle_error = abs(fitted_angle - angle)
+                    length_error = abs(side_lengths[long_index] - length)
+                    fitted_thickness = side_lengths[1 - long_index]
+                    centerline_shift = abs(
+                        (
+                            np.asarray(fitted.centroid.coords[0])
+                            - start
+                            - length / 2 * direction
+                        )
+                        @ normal
+                    )
+                    boundary_displacement = raw.hausdorff_distance(fitted)
+                    relative_thickness_error = (
+                        abs(fitted_thickness - thickness) / thickness
+                    )
+
+                    max_angle_error = max(max_angle_error, angle_error)
+                    max_length_error = max(max_length_error, length_error)
+                    max_centerline_shift = max(
+                        max_centerline_shift, centerline_shift
+                    )
+                    max_boundary_displacement = max(
+                        max_boundary_displacement, boundary_displacement
+                    )
+                    max_relative_thickness_error = max(
+                        max_relative_thickness_error,
+                        relative_thickness_error,
+                    )
+                    self.assertAlmostEqual(raw.area, fitted.area, places=7)
+                    self.assertLessEqual(angle_error, 2.0)
+                    self.assertLessEqual(length_error, 2.0)
+                    self.assertLessEqual(centerline_shift, 1.0)
+                    self.assertLessEqual(boundary_displacement, 1.0 + 1e-8)
+
+        print(
+            "ANALYTIC wall raster maxima:",
+            f"angle_error_deg={max_angle_error:.3f}",
+            f"along_length_error_px={max_length_error:.3f}",
+            f"centerline_shift_px={max_centerline_shift:.3f}",
+            f"boundary_displacement_px={max_boundary_displacement:.3f}",
+            f"relative_thickness_error={max_relative_thickness_error:.3f}",
+        )
+
+    def test_diagonal_wall_fit_and_thin_partition_adjacency(self):
+        labels = np.zeros((48, 48), np.uint8)
+        for x in range(6, 42):
+            y = 7 + x // 2
+            labels[y - 1:y + 2, x] = 1
+
+        def dimensions(shape, scale):
+            corners = np.asarray(shape.minimum_rotated_rectangle.exterior.coords[:4])
+            sides = np.roll(corners, -1, axis=0) - corners
+            lengths = np.linalg.norm(sides, axis=1)
+            long_index = int(np.argmax(lengths))
+            direction = sides[long_index] / lengths[long_index]
+            angle = np.degrees(np.arctan2(direction[1], direction[0]))
+            if angle < 0:
+                angle += 180
+            return (
+                angle,
+                float(lengths[long_index] * scale),
+                float(lengths[1 - long_index] * scale),
+            )
+
+        original_diagonal = footprints(labels)[1]
+        fitted_diagonal = fit_boundaries(labels)[1]
+        scale = 0.05
+        angle, length, thickness = dimensions(fitted_diagonal, scale)
+        before_angle, _, before_thickness = dimensions(original_diagonal, scale)
+        # The fixture's three-pixel vertical band projects onto the wall normal.
+        expected_thickness = 3.0 * scale * np.cos(np.arctan(0.5))
+        scene, warnings = build_scene(labels, 0.05)
+        wall_meshes = [
+            mesh for name, mesh in scene.geometry.items()
+            if name.startswith("wall_")
+        ]
+        self.assertEqual(warnings, ["floor_missing"])
+        self.assertLess(abs(angle - np.degrees(np.arctan(0.5))), 1.5)
+        self.assertLess(abs(before_angle - angle), 1.5)
+        self.assertLess(abs(thickness - expected_thickness), scale * 0.05)
+        self.assertLess(
+            abs(thickness - expected_thickness),
+            abs(before_thickness - expected_thickness),
+        )
+        self.assertLess(abs(length - 2.05), 0.05)
+        self.assertLessEqual(original_diagonal.hausdorff_distance(fitted_diagonal), 1.0)
+        self.assertTrue(all(np.isfinite(mesh.vertices).all() for mesh in wall_meshes))
+        self.assertTrue(all(mesh.nondegenerate_faces().all() for mesh in wall_meshes))
+
+        partition = np.zeros((40, 40), np.uint8)
+        partition[5:35, 5:17] = 4
+        partition[5:35, 17] = 1
+        partition[5:35, 18:30] = 4
+        before_partition = footprints(partition)
+        after_partition = fit_boundaries(partition)
+        self.assertEqual(len(polygons(before_partition[4])), 2)
+        self.assertEqual(len(polygons(after_partition[4])), 2)
+        self.assertTrue(before_partition[1].equals(after_partition[1]))
+        self.assertAlmostEqual(
+            min(opening_plan_dimensions(part, 1.0)[1] for part in polygons(after_partition[1])),
+            1.0,
+        )
+        print(
+            "FIT diagonal: before_angle_deg=", round(before_angle, 3),
+            "after_angle_deg=", round(angle, 3),
+            "along_length_m=", round(length, 4),
+            "intended_perpendicular_thickness_m=", round(expected_thickness, 4),
+            "before_perpendicular_thickness_m=", round(before_thickness, 4),
+            "perpendicular_thickness_m=", round(thickness, 4),
+            "fitted_thickness_error_px=",
+            round(abs(thickness - expected_thickness) / scale, 4),
+            "before_vertices=", len(polygons(original_diagonal)[0].exterior.coords),
+            "after_vertices=", len(polygons(fitted_diagonal)[0].exterior.coords),
+        )
+        print(
+            "FIT thin partition: thickness_px=1 floor_components_before_after=2_2"
+        )
+
+    def test_courtyard_hole_and_valid_openings_baseline(self):
+        labels = np.zeros((40, 40), np.uint8)
+        labels[5:35, 5:35] = 4
+        labels[16:24, 16:24] = 0
+
+        floor_shape = fit_boundaries(labels)[4]
+        scene, warnings = build_scene(labels, 0.05)
+        self.assertEqual(warnings, [])
+        self.assertTrue(any(len(poly.interiors) for poly in polygons(floor_shape)))
+        floor_meshes = [
+            mesh for name, mesh in scene.geometry.items()
+            if name.startswith("floor_")
+        ]
+        courtyard_vertices = sum(len(mesh.vertices) for mesh in floor_meshes)
+        courtyard_faces = sum(len(mesh.faces) for mesh in floor_meshes)
+        print(
+            "BASELINE courtyard:",
+            "hole_count=",
+            sum(len(poly.interiors) for poly in polygons(floor_shape)),
+            "floor_vertices=", courtyard_vertices,
+            "floor_faces=", courtyard_faces,
+        )
+
+        openings = np.zeros((40, 40), np.uint8)
+        openings[:, :] = 4
+        openings[5:35, 20] = 1
+        openings[14:19, 20] = 3
+        openings[26:31, 20] = 2
+        original_openings = footprints(openings)
+        shapes = fit_boundaries(openings, original_openings)
+        window = polygons(shapes[3])[0]
+        door = polygons(shapes[2])[0]
+        original_window = polygons(original_openings[3])[0]
+        original_door = polygons(original_openings[2])[0]
+        self.assertTrue(host_ends(window, shapes[1]))
+        self.assertTrue(host_ends(door, shapes[1]))
+        window_length, window_thickness = opening_plan_dimensions(window, 0.05)
+        door_length, door_thickness = opening_plan_dimensions(door, 0.05)
+        original_window_length, _ = opening_plan_dimensions(original_window, 0.05)
+        original_door_length, _ = opening_plan_dimensions(original_door, 0.05)
+        opening_scene, opening_warnings = build_scene(openings, 0.05)
+        self.assertEqual(opening_warnings, [])
+        default_wall_meshes = [
+            mesh for name, mesh in opening_scene.geometry.items()
+            if name.startswith("wall_")
+        ]
+        default_window_meshes = [
+            mesh for name, mesh in opening_scene.geometry.items()
+            if name.startswith("window_")
+        ]
+        self.assertAlmostEqual(
+            max(mesh.bounds[1, 1] for mesh in default_wall_meshes), 2.50
+        )
+        self.assertAlmostEqual(
+            min(mesh.bounds[0, 1] for mesh in default_window_meshes), 0.85
+        )
+        self.assertAlmostEqual(
+            max(mesh.bounds[1, 1] for mesh in default_window_meshes), 2.05
+        )
+        print(
+            "BASELINE valid-openings:",
+            "window_width_m=", window_length,
+            "window_wall_thickness_m=", window_thickness,
+            "door_width_m=", door_length,
+            "door_wall_thickness_m=", door_thickness,
+            "default_wall_height_m=2.5",
+            "default_sill_height_m=0.85",
+            "default_window_top_m=2.05",
+        )
+        self.assertAlmostEqual(window_length, 0.25, places=8)
+        self.assertAlmostEqual(door_length, 0.25, places=8)
+        self.assertLessEqual(abs(window_length - original_window_length), 0.05)
+        self.assertLessEqual(abs(door_length - original_door_length), 0.05)
+        self.assertLessEqual(window_thickness, 0.05)
+        self.assertLessEqual(door_thickness, 0.05)
+
+        detached = np.copy(openings)
+        detached[32:35, 8:11] = 2
+        detached_scene, detached_warnings = build_scene(detached, 0.05)
+        self.assertIn("unattached_opening", detached_warnings)
+        print(
+            "BASELINE detached-door:",
+            "warning=", detached_warnings,
+            "valid_meshes=", all(
+                np.isfinite(mesh.vertices).all()
+                and mesh.nondegenerate_faces().all()
+                for mesh in detached_scene.geometry.values()
+            ),
+        )
+
+        seam_labels = np.zeros((40, 40), np.uint8)
+        seam_labels[5:35, 5:35] = 4
+        seam_labels[5, 5:35] = 1
+        seam_shapes = fit_boundaries(seam_labels)
+        seam_scene, seam_warnings = build_scene(seam_labels, 0.05)
+        self.assertEqual(seam_warnings, [])
+        expected_seam = seam_shapes[4].boundary.intersection(
+            seam_shapes[1].boundary
+        )
+        for fmt in ("glb", "obj"):
+            mismatch = imported_floor_wall_seam_mismatch(
+                export_scene(seam_scene, fmt), fmt, expected_seam, 0.05
+            )
+            print(
+                "FIT 0.1mm seam:",
+                f"format={fmt}",
+                "worst_shared_floor_wall_mismatch_m=", mismatch,
+                "obj_unit_convention=m (model-space meters)",
+            )
+            self.assertLessEqual(mismatch, 0.0001)
+
+    def test_irregular_floor_hole_extrusion_is_watertight(self):
+        labels = np.zeros((120, 140), np.uint8)
+        labels[10:110, 10:130] = 4
+        for x in range(15, 125, 5):
+            labels[10:12, x] = 0
+        for y in range(15, 105, 5):
+            labels[y:y + 2, 128:130] = 0
+        labels[50:59, 60:69] = 0
+
+        floor_shape = fit_boundaries(labels)[4]
+        self.assertTrue(any(part.interiors for part in polygons(floor_shape)))
+        scene, warnings = build_scene(labels, 0.05)
+        floor_meshes = [
+            mesh for name, mesh in scene.geometry.items()
+            if name.startswith("floor_")
+        ]
+        self.assertEqual(warnings, [])
+        self.assertTrue(floor_meshes)
+        self.assertTrue(all(mesh.is_watertight for mesh in floor_meshes))
+        self.assertAlmostEqual(
+            sum(mesh.volume for mesh in floor_meshes),
+            floor_shape.area * 0.05**2 * 0.03,
+            places=6,
+        )
+
+    def test_openings_fit_both_wall_faces_in_glb_and_obj(self):
+        labels = np.full((40, 52), 4, np.uint8)
+        labels[14:24, 4:48] = 1
+        labels[17:21, 12:20] = 3
+        fixtures = [("off-center thick wall", labels, np.array([1.0, 0.0]), 10.0)]
+
+        labels = np.full((40, 52), 4, np.uint8)
+        labels[15:18, 4:48] = 1
+        labels[16, 24:31] = 2
+        fixtures.append(("thin partition", labels, np.array([1.0, 0.0]), 3.0))
+
+        labels = np.full((40, 52), 4, np.uint8)
+        labels[18:34, 8:46] = 1
+        labels[5:21, 20:24] = 1
+        labels[20:32, 20:36] = 2
+        fixtures.append(("T-junction door", labels, np.array([1.0, 0.0]), 16.0))
+
+        axis = np.array([2.0, 1.0])
+        axis /= np.linalg.norm(axis)
+        normal = np.array([-axis[1], axis[0]])
+        start, end = np.array([9.0, 10.0]), np.array([49.0, 30.0])
+        wall = Polygon(
+            [
+                start + normal * 5,
+                end + normal * 5,
+                end - normal * 5,
+                start - normal * 5,
+            ]
+        )
+        opening_start = start + axis * (0.42 * np.linalg.norm(end - start)) + normal * 1.2
+        opening_end = opening_start + axis * 9
+        window = Polygon(
+            [
+                opening_start + normal * 1.5,
+                opening_end + normal * 1.5,
+                opening_end - normal * 1.5,
+                opening_start - normal * 1.5,
+            ]
+        )
+        labels = np.full((44, 60), 4, np.uint8)
+        for y in range(labels.shape[0]):
+            for x in range(labels.shape[1]):
+                point = Point(x, y)
+                if wall.covers(point):
+                    labels[y, x] = 1
+                if window.covers(point):
+                    labels[y, x] = 3
+        fixtures.append(("diagonal window", labels, axis, 10.0))
+
+        for name, labels, expected_axis, expected_thickness in fixtures:
+            with self.subTest(fixture=name):
+                shapes = fit_boundaries(labels, footprints(labels))
+                opening_class = 2 if name in ("thin partition", "T-junction door") else 3
+                opening = polygons(shapes[opening_class])[0]
+                self.assertTrue(host_ends(opening, shapes[1]))
+                fitted = opening_to_wall_faces(opening, shapes[1])
+                wall_rectangle = np.asarray(
+                    shapes[1].minimum_rotated_rectangle.exterior.coords[:4]
+                )
+                wall_sides = np.roll(wall_rectangle, -1, axis=0) - wall_rectangle
+                host_axis = wall_sides[
+                    np.argmax(np.linalg.norm(wall_sides, axis=1))
+                ]
+                host_axis /= np.linalg.norm(host_axis)
+                self.assertGreaterEqual(abs(np.dot(host_axis, expected_axis)), 0.96)
+                expected_normal = np.array([-host_axis[1], host_axis[0]])
+                span = lambda shape, direction: np.ptp(
+                    np.asarray(shape.exterior.coords) @ direction
+                )
+                self.assertAlmostEqual(
+                    span(fitted, host_axis),
+                    span(opening, host_axis),
+                    delta=0.25,
+                )
+                self.assertAlmostEqual(
+                    span(fitted, expected_normal),
+                    expected_thickness,
+                    delta=0.75,
+                )
+
+                def to_local(x, y, z=None):
+                    x, y = np.asarray(x), np.asarray(y)
+                    return (
+                        x * host_axis[0] + y * host_axis[1],
+                        -x * host_axis[1] + y * host_axis[0],
+                    )
+
+                local_opening = transform_geometry(to_local, opening)
+                local_walls = transform_geometry(to_local, shapes[1])
+                local_fitted = transform_geometry(to_local, fitted)
+                u0, v0, u1, v1 = local_opening.bounds
+                wall_bounds = local_walls.bounds
+                for u in (u0, u1):
+                    section = local_walls.intersection(
+                        LineString(
+                            [
+                                (u, wall_bounds[1] - 1),
+                                (u, wall_bounds[3] + 1),
+                            ]
+                        )
+                    )
+                    parts = [
+                        section,
+                        *getattr(section, "geoms", ()),
+                    ]
+                    intervals = []
+                    for part in parts:
+                        if part.geom_type not in ("LineString", "LinearRing"):
+                            continue
+                        values = np.asarray(part.coords)[:, 1]
+                        low, high = float(values.min()), float(values.max())
+                        if high >= v0 - 1e-8 and low <= v1 + 1e-8:
+                            intervals.append((low, high))
+                    self.assertTrue(intervals, f"{name}: no host faces at u={u}")
+                    expected_faces = (
+                        min(low for low, _ in intervals),
+                        max(high for _, high in intervals),
+                    )
+                    points = np.asarray(local_fitted.exterior.coords[:-1])
+                    end_points = points[np.isclose(points[:, 0], u, atol=1e-7)]
+                    self.assertEqual(len(end_points), 2)
+                    self.assertAlmostEqual(end_points[:, 1].min(), expected_faces[0], places=7)
+                    self.assertAlmostEqual(end_points[:, 1].max(), expected_faces[1], places=7)
+
+                scene, warnings = build_scene(labels, 0.05)
+                self.assertNotIn("unattached_opening", warnings)
+                if opening_class == 3:
+                    window_meshes = [
+                        mesh for name, mesh in scene.geometry.items()
+                        if name.startswith("window_")
+                    ]
+                    self.assertAlmostEqual(
+                        min(mesh.bounds[0, 1] for mesh in window_meshes),
+                        0.85,
+                    )
+                    self.assertAlmostEqual(
+                        max(mesh.bounds[1, 1] for mesh in window_meshes),
+                        2.05,
+                    )
+
+                expected_corners = np.asarray(fitted.exterior.coords[:-1]) * 0.05
+                for fmt in ("glb", "obj"):
+                    imported = trimesh.load(
+                        io.BytesIO(export_scene(scene, fmt)),
+                        file_type=fmt,
+                        force="scene",
+                        process=False,
+                    )
+                    imported_meshes = list(imported.geometry.values())
+                    self.assertTrue(
+                        all(
+                            mesh.nondegenerate_faces().all()
+                            and np.isfinite(mesh.vertices).all()
+                            for mesh in imported_meshes
+                        )
+                    )
+                    vertices = np.vstack([mesh.vertices for mesh in imported_meshes])
+                    for level in (2.05, 2.5):
+                        level_vertices = vertices[
+                            np.isclose(vertices[:, 1], level, atol=1e-5)
+                        ][:, (0, 2)]
+                        for corner in expected_corners:
+                            mismatch = np.linalg.norm(level_vertices - corner, axis=1).min()
+                            self.assertLessEqual(mismatch, 0.0001)
+
+    def test_vertical_dimensions_and_opening_widths_survive_reimport(self):
+        shapes, axes = dimensioned_window_fixture()
+        openings = hosted_openings_from_shapes(shapes, 7)
+        windows = [opening for opening in openings if opening["kind"] == "window"]
+        doors = [opening for opening in openings if opening["kind"] == "door"]
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(len(doors), 1)
+        self.assertAlmostEqual(windows[0]["width_px"], 12.0, delta=0.1)
+        self.assertAlmostEqual(windows[0]["width_px"] * 0.1, 1.2, delta=0.0001)
+        fitted_windows = sorted(
+            polygons(shapes[3]),
+            key=lambda part: (part.centroid.y, part.centroid.x, part.wkb),
+        )
+        for opening, fitted_window in zip(windows, fitted_windows):
+            wall_faces = opening_to_wall_faces(
+                fitted_window,
+                shapes[1],
+            )
+            normal = np.asarray([-opening["axis"][1], opening["axis"][0]])
+            expected_depth = np.ptp(
+                np.asarray(wall_faces.exterior.coords) @ normal
+            )
+            self.assertAlmostEqual(opening["depth_px"], expected_depth, delta=1e-8)
+        specifications = (
+            (windows[0], fitted_windows[0], axes[0], 0.60, 1.80),
+            (windows[1], fitted_windows[1], axes[1], 0.90, 1.80),
+        )
+        overrides = {
+            windows[0]["opening_id"]: {
+                "window_sill_height": 0.60,
+                "window_head_height": 1.80,
+            },
+            windows[1]["opening_id"]: {
+                "window_sill_height": 0.90,
+                "window_head_height": 1.80,
+            },
+            doors[0]["opening_id"]: {"door_head_height": 1.90},
+        }
+        scene, warnings = build_scene_from_shapes(
+            shapes,
+            0.1,
+            dimensions={"wall_height": 3.2},
+            opening_overrides=overrides,
+            mask_revision=7,
+        )
+        self.assertEqual(warnings, [])
+
+        for fmt in ("glb", "obj"):
+            imported = export_scene(scene, fmt)
+            for opening, shape, axis, sill, head in specifications:
+                center = np.asarray(shape.centroid.coords[0]) * 0.1
+                vertices = imported_colored_vertices(
+                    imported, fmt, [60, 143, 172], center, 1.0
+                )
+                along = vertices[:, 0] * axis[0] + vertices[:, 2] * axis[1]
+                width = float(np.ptp(along))
+                levels = np.unique(np.round(vertices[:, 1], 6))
+                self.assertEqual(len(levels), 4, (fmt, levels))
+                self.assertAlmostEqual(
+                    width, opening["width_px"] * 0.1, delta=0.0001
+                )
+                self.assertAlmostEqual(levels[0], sill, delta=0.0001)
+                self.assertAlmostEqual(levels[1], sill + 0.035, delta=0.0001)
+                self.assertAlmostEqual(levels[2], head - 0.035, delta=0.0001)
+                self.assertAlmostEqual(levels[3], head, delta=0.0001)
+                self.assertAlmostEqual(levels[3] - levels[0], head - sill, delta=0.0001)
+                self.assertAlmostEqual(
+                    levels[2] - levels[1], head - sill - 0.07, delta=0.0001
+                )
+                print(
+                    "ELEVATION reimport:",
+                    f"format={fmt}",
+                    f"kind=window",
+                    f"width_m={width:.6f}",
+                    f"structural_height_m={levels[3] - levels[0]:.6f}",
+                    f"clear_height_m={levels[2] - levels[1]:.6f}",
+                )
+
+        taller_scene, _ = build_scene_from_shapes(
+            shapes,
+            0.1,
+            dimensions={"wall_height": 4.0},
+            opening_overrides=overrides,
+            mask_revision=7,
+        )
+        for fmt in ("glb", "obj"):
+            before = export_scene(scene, fmt)
+            after = export_scene(taller_scene, fmt)
+            opening, shape, _, sill, head = specifications[0]
+            center = np.asarray(shape.centroid.coords[0]) * 0.1
+            before_vertices = imported_colored_vertices(
+                before, fmt, [60, 143, 172], center, 1.0
+            )
+            after_vertices = imported_colored_vertices(
+                after, fmt, [60, 143, 172], center, 1.0
+            )
+            self.assertTrue(
+                np.allclose(
+                    np.sort(np.unique(np.round(before_vertices[:, 1], 6))),
+                    np.sort(np.unique(np.round(after_vertices[:, 1], 6))),
+                    atol=0.0001,
+                    rtol=0,
+                )
+            )
+            all_meshes = trimesh.load(
+                io.BytesIO(after), file_type=fmt, force="scene", process=False
+            )
+            wall_vertices = np.vstack(
+                [
+                    mesh.vertices[
+                        np.all(
+                            np.asarray(mesh.visual.vertex_colors)[:, :3]
+                            == [112, 117, 120],
+                            axis=1,
+                        )
+                    ]
+                    for mesh in all_meshes.geometry.values()
+                    if len(mesh.vertices)
+                ]
+            )
+            self.assertAlmostEqual(float(wall_vertices[:, 1].max()), 4.0, delta=0.0001)
+            self.assertGreater(4.0 - head, 0)
+            self.assertAlmostEqual(opening["width_px"] * 0.1, 1.2, delta=0.0001)
+
+    def test_opening_overrides_are_revision_scoped_and_validated(self):
+        url, headers = self.segment()
+        response = self.client.get(url + "/openings", headers=headers)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["mask_revision"], 1)
+        self.assertIn("fitted_outline", response.json)
+        self.assertIsInstance(response.json["fitted_outline"], list)
+        self.assertIn("detached_openings", response.json)
+        openings = response.json["openings"]
+        window = next(item for item in openings if item["kind"] == "window")
+        door = next(item for item in openings if item["kind"] == "door")
+
+        def command(revision, **extra):
+            return dict(
+                review_confirmed=True,
+                mask_revision=revision,
+                calibration=None,
+                **extra,
+            )
+
+        invalid = (
+            (dict(dimensions={"wall_height": 1.5}), 422),
+            (
+                dict(
+                    dimensions={
+                        "window_sill_height": 1.8,
+                        "window_head_height": 1.8,
+                    }
+                ),
+                422,
+            ),
+            (dict(dimensions={"wall_height": float("nan")}), 422),
+            (
+                dict(
+                    dimensions={
+                        "window_sill_height": 0.85,
+                        "window_head_height": 0.90,
+                    }
+                ),
+                422,
+            ),
+            (
+                dict(
+                    vertical_unit="cm",
+                    dimensions={"wall_height": 300},
+                    opening_overrides=[
+                        {
+                            "opening_id": "r0-window-stale",
+                            "dimensions": {"window_head_height": 180},
+                        }
+                    ],
+                ),
+                409,
+            ),
+            (
+                dict(
+                    vertical_unit="m",
+                    opening_overrides=[
+                        {
+                            "opening_id": "r1-window-unknown",
+                            "dimensions": {"window_head_height": 1.8},
+                        }
+                    ],
+                ),
+                422,
+            ),
+            (
+                dict(
+                    vertical_unit="m",
+                    opening_overrides=[
+                        {
+                            "opening_id": door["opening_id"],
+                            "dimensions": {"window_head_height": 1.8},
+                        }
+                    ],
+                ),
+                422,
+            ),
+        )
+        for extra, expected in invalid:
+            result = self.client.post(
+                url + "/geometry",
+                headers=headers,
+                json=command(1, **extra),
+            )
+            self.assertEqual(result.status_code, expected, result.json)
+
+        with self.client.get(url + "/artifacts/labels", headers=headers) as labels:
+            updated = self.client.put(
+                url + "/mask",
+                headers={**headers, "If-Match": "1"},
+                data=labels.data,
+                content_type="image/png",
+            )
+        self.assertEqual(updated.status_code, 200, updated.json)
+        changed_openings = self.client.get(url + "/openings", headers=headers)
+        self.assertEqual(changed_openings.status_code, 200)
+        self.assertEqual(changed_openings.json["mask_revision"], 2)
+        new_window = next(
+            item
+            for item in changed_openings.json["openings"]
+            if item["kind"] == "window"
+        )
+        self.assertNotEqual(window["opening_id"], new_window["opening_id"])
+
+        stale = self.client.post(
+            url + "/geometry",
+            headers=headers,
+            json=command(
+                2,
+                vertical_unit="cm",
+                opening_overrides=[
+                    {
+                        "opening_id": window["opening_id"],
+                        "dimensions": {
+                            "window_sill_height": 60,
+                            "window_head_height": 180,
+                        },
+                    }
+                ],
+            ),
+        )
+        self.assertEqual(stale.status_code, 409, stale.json)
+
+        accepted = self.client.post(
+            url + "/geometry",
+            headers=headers,
+            json=command(
+                2,
+                vertical_unit="cm",
+                dimensions={"wall_height": 320},
+                opening_overrides=[
+                    {
+                        "opening_id": new_window["opening_id"],
+                        "dimensions": {
+                            "window_sill_height": 60,
+                            "window_head_height": 180,
+                        },
+                    },
+                    {
+                        "opening_id": next(
+                            item
+                            for item in changed_openings.json["openings"]
+                            if item["kind"] == "door"
+                        )["opening_id"],
+                        "dimensions": {"door_head_height": 210},
+                    },
+                ],
+            ),
+        )
+        self.assertEqual(accepted.status_code, 202, accepted.json)
+        queued = self.store.claim(self.predictor.identity)
+        self.assertIsNotNone(queued)
+        process(self.store, queued, self.predictor)
+        completed = self.client.get(url, headers=headers).json
+        self.assertEqual(completed["state"], "completed")
+        completed_openings = self.client.get(url + "/openings", headers=headers)
+        self.assertEqual(completed_openings.status_code, 200)
+        self.assertEqual(completed_openings.json["mask_revision"], 2)
+        self.assertIn("fitted_outline", completed_openings.json)
+        self.assertEqual(
+            completed["vertical_dimensions"],
+            {
+                "wall_height": 3.2,
+                "door_head_height": 2.05,
+                "window_sill_height": 0.85,
+                "window_head_height": 2.05,
+            },
+        )
+        self.assertEqual(len(completed["opening_overrides"]), 2)
+        with self.store.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE id=?", (url.rsplit("/", 1)[-1],)
+            ).fetchone()
+        params = json.loads(row["params"])
+        self.assertEqual(params["vertical_dimensions"], {"wall_height": 3.2})
+        self.assertEqual(
+            params["opening_overrides"][new_window["opening_id"]],
+            {"window_head_height": 1.8, "window_sill_height": 0.6},
+        )
+        self.assertEqual(
+            params["opening_overrides"][
+                next(
+                    item
+                    for item in changed_openings.json["openings"]
+                    if item["kind"] == "door"
+                )["opening_id"]
+            ],
+            {"door_head_height": 2.1},
+        )
+        with self.store.connection() as conn:
+            mask_path = self.store.path(conn, row, "labels")
+        window_shape = polygons(fit_boundaries(read_mask(mask_path))[3])[0]
+        scale = calibration(None, row["width"], row["height"])
+        center = np.asarray(window_shape.centroid.coords[0]) * scale
+        for fmt in ("glb", "obj"):
+            with self.client.get(
+                url + "/artifacts/" + fmt, headers=headers
+            ) as artifact:
+                self.assertEqual(artifact.status_code, 200)
+                vertices = imported_colored_vertices(
+                    artifact.data, fmt, [60, 143, 172], center, 1.0
+                )
+            levels = np.unique(np.round(vertices[:, 1], 6))
+            self.assertTrue(
+                np.allclose(levels, [0.6, 0.635, 1.765, 1.8], atol=0.0001, rtol=0),
+                (fmt, levels),
+            )
 
     def test_metrics_transforms_scale(self):
         m = counts(np.array([0, 1, 1, 2]), np.array([0, 1, 2, 2]))

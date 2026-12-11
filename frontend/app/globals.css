@@ -177,6 +177,7 @@
   border: 1px solid var(--border);
   border-radius: 1rem;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
 }
 .work-panel h2,
@@ -246,4 +247,41 @@
   border-radius: 50%;
   padding: 0 0.3rem;
   pointer-events: none;
+}
+.plan-view .detached-marker {
+  background: var(--destructive);
+  border: 2px solid white;
+  border-radius: 50%;
+  width: 1.25rem;
+  height: 1.25rem;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+}
+.outline-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.8rem;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.outline-switch legend {
+  width: 100%;
+  font-size: 0.9rem;
+  margin-bottom: 0.25rem;
+}
+@media (max-width: 640px) {
+  .work-panel {
+    padding: 0.75rem;
+  }
+  .plan-view {
+    max-width: 100%;
+  }
+  .work-panel button,
+  .work-panel select,
+  .work-panel input {
+    max-width: 100%;
+  }
 }
