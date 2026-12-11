@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -134,6 +135,48 @@ def stop_child(child):
             child.wait()
 
 
+def _log_storage_full(stage, exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    if not isinstance(code, int) or code & 0xFF != sqlite3.SQLITE_FULL:
+        return False
+    log.error(
+        json.dumps(
+            dict(
+                stage=stage,
+                exception=type(exc).__name__,
+                sqlite_errorcode=code,
+                outcome="storage_full",
+            )
+        )
+    )
+    return True
+
+
+def reset_worker_state(store):
+    try:
+        with store.connection(True) as conn:
+            conn.execute("DELETE FROM worker")
+            conn.execute(
+                "UPDATE jobs SET state='failed',revision=revision+1,error_code='interrupted',attempt=NULL,deadline=NULL WHERE state IN ('segment_running','geometry_running')"
+            )
+    except sqlite3.OperationalError as exc:
+        if not _log_storage_full("supervisor_recovery", exc):
+            raise
+        return False
+    return True
+
+
+def clear_worker_row(store):
+    try:
+        with store.connection(True) as conn:
+            conn.execute("DELETE FROM worker")
+    except sqlite3.OperationalError as exc:
+        if not _log_storage_full("supervisor_worker_cleanup", exc):
+            raise
+        return False
+    return True
+
+
 def supervise(child_command=None):
     import fcntl
 
@@ -141,11 +184,9 @@ def supervise(child_command=None):
     with (store.cfg.root / "supervisor.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
-            with store.connection(True) as conn:
-                conn.execute("DELETE FROM worker")
-                conn.execute(
-                    "UPDATE jobs SET state='failed',revision=revision+1,error_code='interrupted',attempt=NULL,deadline=NULL WHERE state IN ('segment_running','geometry_running')"
-                )
+            if not reset_worker_state(store):
+                time.sleep(2)
+                continue
             child = subprocess.Popen(
                 child_command or [sys.executable, "-m", "backend.worker", "child"],
                 env={**os.environ, "FP_SUPERVISOR_PID": str(os.getpid())},
@@ -173,8 +214,7 @@ def supervise(child_command=None):
                     time.sleep(1)
             finally:
                 stop_child(child)
-                with store.connection(True) as conn:
-                    conn.execute("DELETE FROM worker")
+                clear_worker_row(store)
             time.sleep(2)
 
 
