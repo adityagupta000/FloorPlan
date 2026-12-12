@@ -1,4 +1,5 @@
 import hashlib
+import json
 import math
 import os
 import secrets
@@ -9,6 +10,11 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from .images import Problem
+from .measurements import (
+    DEFAULT_VERTICAL_DIMENSIONS,
+    ESTIMATED_LONGEST_SIDE_M,
+    LEGACY_VERTICAL_DIMENSIONS,
+)
 
 
 def now():
@@ -30,7 +36,29 @@ class Store:
                 conn.executescript(
                     (Path(__file__).parent / "migrations/001_jobs.sql").read_text()
                 )
-            elif version != 1:
+                version = 1
+            if version == 1:
+                conn.execute("BEGIN IMMEDIATE")
+                for row in conn.execute("SELECT id,params FROM jobs").fetchall():
+                    params = json.loads(row["params"]) if row["params"] else {}
+                    dimensions = params.get("vertical_dimensions", {})
+                    if not isinstance(dimensions, dict):
+                        raise RuntimeError("Invalid saved vertical dimensions")
+                    params.setdefault("calibration", None)
+                    params["vertical_dimensions"] = {
+                        **LEGACY_VERTICAL_DIMENSIONS,
+                        **dimensions,
+                    }
+                    params.setdefault(
+                        "vertical_dimensions_explicit", sorted(dimensions)
+                    )
+                    params.setdefault("opening_overrides", {})
+                    conn.execute(
+                        "UPDATE jobs SET params=? WHERE id=?",
+                        (json.dumps(params, sort_keys=True), row["id"]),
+                    )
+                conn.execute("PRAGMA user_version=2")
+            elif version != 2:
                 raise RuntimeError("Unsupported database schema")
 
     @contextmanager
@@ -125,6 +153,15 @@ class Store:
 
     def create(self, image):
         job, token = uuid.uuid4().hex, secrets.token_urlsafe(32)
+        params = json.dumps(
+            {
+                "calibration": None,
+                "vertical_dimensions": DEFAULT_VERTICAL_DIMENSIONS,
+                "vertical_dimensions_explicit": [],
+                "opening_overrides": {},
+            },
+            sort_keys=True,
+        )
         source = self.save(job, "source", 0, lambda out: image.save(out, "PNG"))
         try:
             with self.connection(True) as conn:
@@ -135,8 +172,15 @@ class Store:
                     raise Problem("capacity", 503)
                 created = now()
                 conn.execute(
-                    "INSERT INTO jobs(id,token_hash,created,expires_at,width,height,state) VALUES(?,?,?,?,?,?,'uploaded')",
-                    (job, digest(token), created, created + self.cfg.ttl, *image.size),
+                    "INSERT INTO jobs(id,token_hash,created,expires_at,width,height,state,params) VALUES(?,?,?,?,?,?,'uploaded',?)",
+                    (
+                        job,
+                        digest(token),
+                        created,
+                        created + self.cfg.ttl,
+                        *image.size,
+                        params,
+                    ),
                 )
                 self.register(conn, [source])
             return job, token
@@ -145,32 +189,44 @@ class Store:
             raise
 
     def claim(self, model_id):
-        with self.connection(True) as conn:
-            row = conn.execute(
-                "SELECT * FROM jobs WHERE state IN ('segment_queued','geometry_queued') AND expires_at>? ORDER BY created,id LIMIT 1",
-                (now(),),
-            ).fetchone()
-            if not row:
-                return None
-            attempt = uuid.uuid4().hex
-            conn.execute(
-                "UPDATE jobs SET state=?,revision=revision+1,attempt=?,deadline=?,model_id=COALESCE(model_id,?) WHERE id=?",
-                (
-                    row["state"].replace("_queued", "_running"),
-                    attempt,
-                    min(now() + self.cfg.deadline, row["expires_at"]),
-                    model_id,
-                    row["id"],
-                ),
-            )
-            return dict(
-                conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
-            )
+        for _ in range(5):
+            try:
+                with self.connection(True) as conn:
+                    row = conn.execute(
+                        "SELECT * FROM jobs WHERE state IN ('segment_queued','geometry_queued') AND expires_at>? ORDER BY created,id LIMIT 1",
+                        (now(),),
+                    ).fetchone()
+                    if not row:
+                        return None
+                    attempt = uuid.uuid4().hex
+                    conn.execute(
+                        "UPDATE jobs SET state=?,revision=revision+1,attempt=?,deadline=?,model_id=COALESCE(model_id,?) WHERE id=?",
+                        (
+                            row["state"].replace("_queued", "_running"),
+                            attempt,
+                            min(now() + self.cfg.deadline, row["expires_at"]),
+                            model_id,
+                            row["id"],
+                        ),
+                    )
+                    return dict(
+                        conn.execute(
+                            "SELECT * FROM jobs WHERE id=?", (row["id"],)
+                        ).fetchone()
+                    )
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in (
+                    sqlite3.SQLITE_BUSY,
+                    sqlite3.SQLITE_LOCKED,
+                ):
+                    raise
+                time.sleep(0.05)
+        return None
 
 
 def calibration(value, w, h):
     if value is None:
-        return 5.12 / max(w, h)
+        return ESTIMATED_LONGEST_SIDE_M / max(w, h)
 
     def number(v):
         return type(v) in (int, float) and abs(v) <= 1e9 and math.isfinite(v)

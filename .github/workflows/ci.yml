@@ -9,8 +9,12 @@ jobs:
         with: {python-version: "3.12"}
       - uses: actions/setup-node@v4
         with: {node-version: "24"}
-      - run: pip install -r backend/requirements.txt opencv-python-headless==4.11.0.86
-      - run: python -m unittest discover -v
+      - run: pip install -r backend/requirements.txt opencv-python-headless==4.11.0.86 pytest==8.4.2 playwright
+      - run: python -m pytest -q tests
       - run: npm ci && npm run typecheck && npm run build
         working-directory: frontend
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m tests.browser_smoke
+        env:
+          CHROMIUM: ""
       - run: docker build -f backend/Dockerfile --target api -t floorplan-api .

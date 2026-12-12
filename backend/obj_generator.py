@@ -15,8 +15,16 @@ from shapely import (
     unary_union,
 )
 from shapely.geometry import LineString, Polygon
-from shapely.ops import polygonize
+from shapely.ops import polygonize, transform as transform_geometry
 from .images import Problem, read_mask, validate_labels
+from .regularize import regularize_labels
+from .measurements import (
+    DEFAULT_VERTICAL_DIMENSIONS,
+    ESTIMATED_LONGEST_SIDE_M,
+    FINISHED_FLOOR_LEVEL_M,
+    FLOOR_SLAB_THICKNESS_M,
+    WINDOW_FRAME_MEMBER_M,
+)
 
 MAX_RUNS = 45_000
 MAX_PARTS = 4_000
@@ -25,15 +33,17 @@ FIT_TOLERANCE_PX = 1.0
 FIT_MAX_DISPLACEMENT_PX = 1.0
 FIT_TILE_SIZE_PX = 64
 FIT_WIDTH_AGREEMENT_PX = 0.1  # The analytic diagonal raster differs by 0.058 px.
-DEFAULT_WALL_HEIGHT_M = 2.50
-DEFAULT_DOOR_HEAD_HEIGHT_M = 2.05
-DEFAULT_WINDOW_SILL_HEIGHT_M = 0.85
-DEFAULT_WINDOW_HEAD_HEIGHT_M = 2.05
-WINDOW_RAIL_HEIGHT_M = 0.035
+FIT_MAX_RELATIVE_THICKNESS_DISPLACEMENT = 0.25
+FIT_MAX_RELATIVE_RUN_DISPLACEMENT = 0.02
+DEFAULT_WALL_HEIGHT_M = DEFAULT_VERTICAL_DIMENSIONS["wall_height"]
+DEFAULT_DOOR_HEAD_HEIGHT_M = DEFAULT_VERTICAL_DIMENSIONS["door_head_height"]
+DEFAULT_WINDOW_SILL_HEIGHT_M = DEFAULT_VERTICAL_DIMENSIONS["window_sill_height"]
+DEFAULT_WINDOW_HEAD_HEIGHT_M = DEFAULT_VERTICAL_DIMENSIONS["window_head_height"]
+WINDOW_RAIL_HEIGHT_M = WINDOW_FRAME_MEMBER_M
 COLORS = {
-    "wall": [112, 117, 120, 255],
-    "window": [60, 143, 172, 255],
-    "floor": [220, 198, 158, 255],
+    "wall": [184, 192, 204, 255],
+    "window": [56, 189, 248, 255],
+    "floor": [229, 211, 179, 255],
 }
 WALL, SILL, TOP = (
     DEFAULT_WALL_HEIGHT_M,
@@ -301,6 +311,232 @@ def _tile_partition(labels, shapes, bounds):
     return fitted, None
 
 
+def _line_parts(shape):
+    if shape.is_empty:
+        return []
+    if shape.geom_type in ("LineString", "LinearRing", "Point"):
+        return [shape]
+    return [part for child in shape.geoms for part in _line_parts(child)]
+
+
+def _wall_cross_sections(part, direction):
+    normal = np.array([-direction[1], direction[0]])
+    points = np.asarray(part.exterior.coords[:-1])
+    along = points @ direction
+    across = points @ normal
+    start, end = float(along.min()), float(along.max())
+    length = end - start
+    if length <= 0:
+        return None
+
+    count = min(25, max(9, int(length / 8)))
+    sections = []
+    for u in np.linspace(start + length * 0.15, end - length * 0.15, count):
+        line = LineString(
+            [
+                u * direction + (float(across.min()) - 1) * normal,
+                u * direction + (float(across.max()) + 1) * normal,
+            ]
+        )
+        intervals = []
+        for segment in _line_parts(part.intersection(line)):
+            values = np.asarray(segment.coords) @ normal
+            if len(values) > 1:
+                intervals.append((float(values.min()), float(values.max())))
+        intervals.sort()
+        merged = []
+        for low, high in intervals:
+            if merged and low <= merged[-1][1] + 1e-7:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+            else:
+                merged.append((low, high))
+        if len(merged) == 1 and merged[0][1] > merged[0][0]:
+            low, high = merged[0]
+            sections.append((float(u), low, high))
+    return sections
+
+
+def _fit_continuous_oblique_wall(shape, domain):
+    parts = polygons(shape)
+    if len(parts) != 1 or parts[0].interiors:
+        return None
+    part = parts[0]
+    if part.boundary.intersection(domain.boundary).length > 1e-8:
+        return None
+
+    corners = np.asarray(part.minimum_rotated_rectangle.exterior.coords[:4])
+    sides = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(sides, axis=1)
+    direction = sides[np.argmax(lengths)] / lengths.max()
+    angle = _oblique_angle(part)
+    if angle is None or angle < 2 or angle > 88 or 44 <= angle <= 46:
+        return None
+    if lengths.max() < FIT_TILE_SIZE_PX:
+        return None
+
+    sections = _wall_cross_sections(part, direction)
+    if sections is None or len(sections) < 7:
+        return None
+    sections = np.asarray(sections)
+    widths = sections[:, 2] - sections[:, 1]
+    thickness = float(np.median(widths))
+    width_mad = float(np.median(np.abs(widths - thickness)))
+    if width_mad > max(0.35, thickness * 0.1):
+        return None
+
+    centers = (sections[:, 1] + sections[:, 2]) / 2
+    slope = float(np.polyfit(sections[:, 0], centers, 1)[0])
+    direction = direction + slope * np.array([-direction[1], direction[0]])
+    direction /= np.linalg.norm(direction)
+    if np.dot(direction, sides[np.argmax(lengths)] / lengths.max()) < 0:
+        direction *= -1
+
+    sections = _wall_cross_sections(part, direction)
+    if sections is None or len(sections) < 7:
+        return None
+    sections = np.asarray(sections)
+    widths = sections[:, 2] - sections[:, 1]
+    thickness = float(np.median(widths))
+    if np.median(np.abs(widths - thickness)) > max(0.35, thickness * 0.1):
+        return None
+    low, high = float(np.median(sections[:, 1])), float(np.median(sections[:, 2]))
+    if high - low <= 1:
+        return None
+
+    points = np.asarray(part.exterior.coords[:-1])
+    along = points @ direction
+    start, end = float(along.min()), float(along.max())
+    length = end - start
+    area_width = part.area / length if length > 0 else 0
+    if length < FIT_TILE_SIZE_PX or abs((high - low) - area_width) > max(
+        FIT_WIDTH_AGREEMENT_PX, thickness * 0.1
+    ):
+        return None
+    center = (low + high) / 2
+    low, high = center - area_width / 2, center + area_width / 2
+    fitted = Polygon(
+        [
+            start * direction + low * np.array([-direction[1], direction[0]]),
+            end * direction + low * np.array([-direction[1], direction[0]]),
+            end * direction + high * np.array([-direction[1], direction[0]]),
+            start * direction + high * np.array([-direction[1], direction[0]]),
+        ]
+    )
+    max_displacement = min(
+        FIT_MAX_DISPLACEMENT_PX,
+        FIT_MAX_RELATIVE_THICKNESS_DISPLACEMENT * thickness,
+        FIT_MAX_RELATIVE_RUN_DISPLACEMENT * length,
+    )
+    if (
+        not fitted.is_valid
+        or part.hausdorff_distance(fitted) > max_displacement + 1e-8
+    ):
+        return None
+    return fitted
+
+
+def _wall_displacement_is_safe(before, after):
+    before_parts, after_parts = polygons(before), polygons(after)
+    if len(before_parts) != len(after_parts):
+        return False
+    unmatched = after_parts.copy()
+    for part in before_parts:
+        if not unmatched:
+            return False
+        match = min(
+            unmatched,
+            key=lambda candidate: part.centroid.distance(candidate.centroid),
+        )
+        unmatched.remove(match)
+        corners = np.asarray(part.minimum_rotated_rectangle.exterior.coords[:4])
+        lengths = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+        thickness, run = float(lengths.min()), float(lengths.max())
+        limit = min(
+            FIT_MAX_DISPLACEMENT_PX,
+            FIT_MAX_RELATIVE_THICKNESS_DISPLACEMENT * thickness,
+            FIT_MAX_RELATIVE_RUN_DISPLACEMENT * run,
+        )
+        if part.hausdorff_distance(match) > limit + 1e-8:
+            return False
+    return True
+
+
+def _crosses_fit_tile(part):
+    x0, y0, x1, y1 = part.bounds
+    return (
+        int(np.floor(x0 / FIT_TILE_SIZE_PX))
+        != int(np.floor(x1 / FIT_TILE_SIZE_PX))
+        or int(np.floor(y0 / FIT_TILE_SIZE_PX))
+        != int(np.floor(y1 / FIT_TILE_SIZE_PX))
+    )
+
+
+def _refine_axis_aligned_wall_edges(fitted, domain):
+    walls = polygons(fitted[1])
+    refined = []
+    for part in walls:
+        angle = _oblique_angle(part)
+        if (
+            not _crosses_fit_tile(part)
+            or angle is None
+            or min(angle, abs(90 - angle)) > 2
+        ):
+            refined.append(part)
+            continue
+        candidate = part.simplify(
+            FIT_TOLERANCE_PX,
+            preserve_topology=True,
+        )
+        if (
+            candidate.is_empty
+            or not candidate.is_valid
+            or len(polygons(candidate)) != 1
+            or len(polygons(candidate)[0].interiors) != len(part.interiors)
+            or not _wall_displacement_is_safe(part, candidate)
+        ):
+            refined.append(part)
+            continue
+        refined.append(candidate)
+
+    wall_candidate = unary_union(refined)
+    if (
+        not wall_candidate.is_valid
+        or len(polygons(wall_candidate)) != len(walls)
+        or wall_candidate.intersection(unary_union([fitted[2], fitted[3]])).area
+        > 1e-8
+    ):
+        return fitted
+
+    candidate = dict(fitted)
+    candidate[1] = wall_candidate
+    candidate[4] = fitted[4].difference(wall_candidate)
+    candidate[0] = domain.difference(
+        unary_union([candidate[1], candidate[2], candidate[3], candidate[4]])
+    )
+    for cls in range(5):
+        before, after = fitted[cls], candidate[cls]
+        if (
+            not after.is_valid
+            or len(polygons(before)) != len(polygons(after))
+            or sum(len(part.interiors) for part in polygons(before))
+            != sum(len(part.interiors) for part in polygons(after))
+        ):
+            return fitted
+    for left in range(5):
+        for right in range(left + 1, 5):
+            if (
+                (_shared_length(fitted[left], fitted[right]) > 1e-8)
+                != (_shared_length(candidate[left], candidate[right]) > 1e-8)
+            ):
+                return fitted
+    for cls in (2, 3):
+        for opening in polygons(fitted[cls]):
+            was_hosted = host_ends(opening, fitted[1])
+            if was_hosted != host_ends(opening, candidate[1]):
+                return fitted
+    return candidate
+
+
 def fit_boundaries(labels, shapes=None):
     """Simplify shared mask edges by at most one source pixel, or keep them intact."""
     if shapes is None:
@@ -380,6 +616,31 @@ def fit_boundaries(labels, shapes=None):
             after_touch = _shared_length(fitted[left], fitted[right]) > 1e-8
             if before_touch != after_touch:
                 return shapes
+    fitted = _refine_axis_aligned_wall_edges(fitted, domain)
+
+    other_classes = unary_union([fitted[2], fitted[3], fitted[4]])
+    refined_walls = []
+    for part in polygons(fitted[1]):
+        candidate = _fit_continuous_oblique_wall(part, domain)
+        if (
+            candidate is not None
+            and candidate.intersection(other_classes).area <= 1e-8
+        ):
+            refined_walls.append(candidate)
+        else:
+            refined_walls.append(part)
+    wall_candidate = unary_union(refined_walls)
+    if (
+        wall_candidate.is_valid
+        and len(polygons(wall_candidate)) == len(polygons(fitted[1]))
+        and all(
+            not host_ends(opening, fitted[1])
+            or host_ends(opening, wall_candidate)
+            for cls in (2, 3)
+            for opening in polygons(fitted[cls])
+        )
+    ):
+        fitted[1] = wall_candidate
     return {
         cls: fitted[cls].simplify(0, preserve_topology=True)
         for cls in range(1, 5)
@@ -473,13 +734,6 @@ def _opening_wall_face_geometry(opening, walls):
     min_face_width = max(0.5, (v1 - v0) * 0.5)
     max_face_width = max(4.0 * (v1 - v0), (v1 - v0) + 32.0)
 
-    def line_parts(shape):
-        if shape.is_empty:
-            return []
-        if shape.geom_type in ("LineString", "LinearRing", "Point"):
-            return [shape]
-        return [part for child in shape.geoms for part in line_parts(child)]
-
     face_extents = []
     for endpoint, direction in ((u0, 1), (u1, -1)):
         candidates = []
@@ -489,7 +743,7 @@ def _opening_wall_face_geometry(opening, walls):
                     LineString([(u, wall_bounds[1] - 1), (u, wall_bounds[3] + 1)])
                 )
                 intervals = []
-                for part in line_parts(section):
+                for part in _line_parts(section):
                     values = np.asarray(part.coords)[:, 1]
                     low, high = float(values.min()), float(values.max())
                     if high >= v0 - 1.0 and low <= v1 + 1.0:
@@ -523,8 +777,76 @@ def _opening_wall_face_geometry(opening, walls):
     return fitted, axis, u1 - u0
 
 
+def _window_frame_members(wall_faces, axis, scale, sill, head):
+    """Return four non-overlapping frame footprints clipped to the host-wall depth."""
+    direction = np.asarray(axis, dtype=float)
+
+    def to_local(x, y, z=None):
+        x, y = np.asarray(x), np.asarray(y)
+        return (
+            x * direction[0] + y * direction[1],
+            -x * direction[1] + y * direction[0],
+        )
+
+    def from_local(u, v, z=None):
+        u, v = np.asarray(u), np.asarray(v)
+        return (
+            u * direction[0] - v * direction[1],
+            u * direction[1] + v * direction[0],
+        )
+
+    local_faces = transform_geometry(to_local, wall_faces)
+    u0, v0, u1, v1 = local_faces.bounds
+    width_m = (u1 - u0) * scale
+    opening_height_m = head - sill
+    member_m = min(
+        WINDOW_FRAME_MEMBER_M,
+        width_m / 3,
+        opening_height_m / 3,
+    )
+    member_px = member_m / scale
+    if member_px <= 0 or u1 - u0 <= 2 * member_px:
+        raise Problem("window_frame_unresolved", 422)
+
+    def strip(start, end):
+        return local_faces.intersection(box(start, v0 - 1e-8, end, v1 + 1e-8))
+
+    members = (
+        (strip(u0, u0 + member_px), sill + member_m, head - member_m),
+        (strip(u1 - member_px, u1), sill + member_m, head - member_m),
+        (strip(u0 + member_px, u1 - member_px), sill, sill + member_m),
+        (strip(u0 + member_px, u1 - member_px), head - member_m, head),
+    )
+    return [
+        (transform_geometry(from_local, shape), bottom, top)
+        for shape, bottom, top in members
+        if not shape.is_empty and top > bottom
+    ]
+
+
 def opening_to_wall_faces(opening, walls):
     return _opening_wall_face_geometry(opening, walls)[0]
+
+
+def _trusted_opening_faces(opening):
+    """Regularized openings already span the full host-wall depth; no resolving needed."""
+    coords = np.asarray(opening.minimum_rotated_rectangle.exterior.coords[:4])
+    sides = np.roll(coords, -1, axis=0) - coords
+    lengths = np.linalg.norm(sides, axis=1)
+    return opening, sides[np.argmax(lengths)] / lengths.max(), float(lengths.max())
+
+
+def plan_shapes(labels, regularize=True):
+    """One shared source of plan geometry for review, validation and extrusion.
+
+    Opening ids hash the opening geometry, so every caller must use this same function or
+    ids shown in review will not match the ids the geometry stage looks up.
+    """
+    if regularize:
+        result = regularize_labels(labels)
+        if result is not None:
+            return result.shapes
+    return fit_boundaries(labels, footprints(labels))
 
 
 def _hosted_openings(shapes, mask_revision):
@@ -542,7 +864,11 @@ def _hosted_openings(shapes, mask_revision):
         for opening in parts:
             if not host_ends(opening, shapes[1]):
                 continue
-            faces, axis, width_px = _opening_wall_face_geometry(opening, shapes[1])
+            faces, axis, width_px = (
+                _trusted_opening_faces(opening)
+                if getattr(shapes, "trusted_openings", False)
+                else _opening_wall_face_geometry(opening, shapes[1])
+            )
             normal = np.asarray([-axis[1], axis[0]], dtype=float)
             depth_px = float(
                 np.ptp(np.asarray(faces.exterior.coords, dtype=float) @ normal)
@@ -571,12 +897,25 @@ def _ring_coordinates(ring):
     return [[float(x), float(y)] for x, y in ring.coords]
 
 
-def fitted_outline_from_shapes(shapes):
-    """Bounded source-pixel outline payload for review and inspection."""
+def fitted_outline_from_shapes(shapes, mask_revision=1):
+    """Return bounded outlines using the same fitted host faces as extrusion."""
+    resolved = {cls: shapes[cls] for cls in range(1, 5)}
+    hosted = _hosted_openings(shapes, mask_revision)
+    for cls in (2, 3):
+        matching = [opening for opening in hosted if opening["class_id"] == cls]
+        if matching:
+            original = unary_union([opening["opening"] for opening in matching])
+            resolved[cls] = unary_union(
+                [
+                    *(opening["wall_faces"] for opening in matching),
+                    shapes[cls].difference(original),
+                ]
+            )
+
     boundaries = []
     for cls in range(1, 5):
         polygons_payload = []
-        for part in polygons(shapes[cls]):
+        for part in polygons(resolved[cls]):
             if not part.is_valid or part.is_empty:
                 continue
             polygons_payload.append(
@@ -624,8 +963,7 @@ def detached_openings_from_shapes(shapes, mask_revision):
 
 def hosted_openings(labels, mask_revision):
     """Return revision-scoped identifiers and fitted widths for attached openings."""
-    shapes = fit_boundaries(labels, footprints(labels))
-    return hosted_openings_from_shapes(shapes, mask_revision)
+    return hosted_openings_from_shapes(plan_shapes(labels), mask_revision)
 
 
 def hosted_openings_from_shapes(shapes, mask_revision):
@@ -785,7 +1123,7 @@ def normalize_vertical_inputs(unit, dimensions, overrides, openings, mask_revisi
 
 
 def build_scene(labels, scale, dimensions=None, opening_overrides=None, mask_revision=1):
-    shapes = fit_boundaries(labels, footprints(labels))
+    shapes = plan_shapes(labels)
     return build_scene_from_shapes(
         shapes, scale, dimensions, opening_overrides, mask_revision
     )
@@ -861,7 +1199,12 @@ def build_scene_from_shapes(
     ):
         raise Problem("overlapping_openings", 422)
 
-    add(shapes[4], -0.03, 0, "floor")
+    add(
+        shapes[4],
+        FINISHED_FLOOR_LEVEL_M - FLOOR_SLAB_THICKNESS_M,
+        FINISHED_FLOOR_LEVEL_M,
+        "floor",
+    )
     add(wall_shape, 0, dimensions["wall_height"], "wall")
     if shapes[4].is_empty:
         warnings.add("floor_missing")
@@ -883,18 +1226,10 @@ def build_scene_from_shapes(
                 "window_head_height", dimensions["window_head_height"]
             )
             add(wall_faces, 0, sill, "wall")
-            add(
-                wall_faces,
-                sill,
-                sill + WINDOW_RAIL_HEIGHT_M,
-                "window",
-            )
-            add(
-                wall_faces,
-                head - WINDOW_RAIL_HEIGHT_M,
-                head,
-                "window",
-            )
+            for frame_shape, bottom, top in _window_frame_members(
+                wall_faces, opening["axis"], scale, sill, head
+            ):
+                add(frame_shape, bottom, top, "window")
             add(wall_faces, head, dimensions["wall_height"], "wall")
     if not scene.geometry:
         raise Problem("insufficient_geometry", 422)
@@ -904,15 +1239,30 @@ def build_scene_from_shapes(
 def export_scene(scene, fmt):
     import io
 
+    for mesh in scene.geometry.values():
+        mesh.vertex_normals = mesh.vertex_normals
     if fmt == "glb":
         data = scene.export(file_type="glb")
     elif fmt == "obj":
-        data = scene.to_geometry().export(file_type="obj", include_color=True).encode()
+        data = scene.export(file_type="obj", include_color=True).encode()
     else:
         raise ValueError("Unsupported mesh format")
     if len(data) > 64 * 1024 * 1024:
         raise Problem("mesh_limit", 422)
-    check = trimesh.load(io.BytesIO(data), file_type=fmt, force="scene", process=False)
+    if fmt == "obj":
+        check = trimesh.load(
+            io.BytesIO(data),
+            file_type=fmt,
+            force="scene",
+            process=True,
+            split_objects=True,
+        )
+        if not all(mesh.is_watertight for mesh in check.geometry.values()):
+            raise Problem("invalid_mesh", 422)
+    else:
+        check = trimesh.load(
+            io.BytesIO(data), file_type=fmt, force="scene", process=False
+        )
     if (
         not check.geometry
         or not np.isfinite(check.bounds).all()
@@ -924,7 +1274,7 @@ def export_scene(scene, fmt):
 
 def generate_obj_from_mask(mask_path, output_obj_path, verbose=True):
     labels = read_mask(mask_path)
-    scene, _ = build_scene(labels, 5.12 / max(labels.shape))
+    scene, _ = build_scene(labels, ESTIMATED_LONGEST_SIDE_M / max(labels.shape))
     Path(output_obj_path).write_bytes(export_scene(scene, "obj"))
     return True
 

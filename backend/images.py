@@ -5,7 +5,13 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 NAMES = ("background", "wall", "door", "window", "floor")
 PALETTE = np.array(
-    [[246, 246, 243], [68, 74, 80], [175, 76, 49], [44, 143, 172], [220, 198, 158]],
+    [
+        [246, 246, 243],
+        [184, 192, 204],
+        [199, 107, 67],
+        [56, 189, 248],
+        [229, 211, 179],
+    ],
     dtype=np.uint8,
 )
 

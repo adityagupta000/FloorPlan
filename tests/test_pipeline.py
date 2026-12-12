@@ -1,5 +1,6 @@
 import io
 import json
+import struct
 import tempfile
 import unittest
 import trimesh
@@ -20,6 +21,7 @@ from backend.obj_generator import (
     build_scene_from_shapes,
     export_scene,
     fit_boundaries,
+    fitted_outline_from_shapes,
     footprints,
     host_ends,
     hosted_openings,
@@ -139,8 +141,8 @@ def imported_floor_wall_seam_mismatch(data, fmt, expected_seam, scale):
         colors = np.asarray(mesh.visual.face_colors)
         triangles = vertices[faces]
         at_floor = np.all(np.isclose(triangles[:, :, 1], 0.0, atol=1e-6), axis=1)
-        is_floor = np.all(colors[:, :3] == [220, 198, 158], axis=1)
-        is_wall = np.all(colors[:, :3] == [112, 117, 120], axis=1)
+        is_floor = np.all(colors[:, :3] == [229, 211, 179], axis=1)
+        is_wall = np.all(colors[:, :3] == [184, 192, 204], axis=1)
         floor_triangles.extend(triangles[at_floor & is_floor])
         wall_triangles.extend(triangles[at_floor & is_wall])
     floor_cap = unary_union(
@@ -157,6 +159,37 @@ def imported_floor_wall_seam_mismatch(data, fmt, expected_seam, scale):
     if expected_world.is_empty or actual_seam.is_empty:
         return float("inf")
     return expected_world.hausdorff_distance(actual_seam)
+
+
+def interior_widths(shape, start, direction, normal, length):
+    points = np.asarray(shape.exterior.coords)
+    projected = points @ normal
+    widths = []
+    for fraction in np.linspace(0.2, 0.8, 13):
+        u = float(start @ direction + length * fraction)
+        line = LineString(
+            [
+                u * direction + (projected.min() - 2) * normal,
+                u * direction + (projected.max() + 2) * normal,
+            ]
+        )
+        section = shape.intersection(line)
+        segments = (
+            [section]
+            if section.geom_type == "LineString"
+            else [
+                part
+                for part in getattr(section, "geoms", ())
+                if part.geom_type == "LineString"
+            ]
+        )
+        if len(segments) != 1:
+            raise AssertionError(
+                f"Expected one interior wall section; got {len(segments)}"
+            )
+        values = np.asarray(segments[0].coords) @ normal
+        widths.append(float(values.max() - values.min()))
+    return np.asarray(widths)
 
 
 class Pipeline(unittest.TestCase):
@@ -187,6 +220,76 @@ class Pipeline(unittest.TestCase):
         row = self.store.claim(self.predictor.identity)
         process(self.store, row, self.predictor)
         return url, h
+
+    def test_new_jobs_persist_resolved_measurements(self):
+        url, headers = self.upload()
+        created = self.client.get(url, headers=headers).json
+        self.assertEqual(
+            created["vertical_dimensions"],
+            {
+                "wall_height": 2.5,
+                "door_head_height": 2.05,
+                "window_sill_height": 0.85,
+                "window_head_height": 2.05,
+            },
+        )
+        self.assertEqual(created["vertical_dimensions_explicit"], [])
+        self.assertIsNone(created["calibration"])
+        self.assertEqual(created["scale_mode"], "estimated")
+        self.assertAlmostEqual(created["scale_m_per_px"], 5.12 / 40)
+
+        with self.store.connection() as conn:
+            row = conn.execute(
+                "SELECT params FROM jobs WHERE id=?", (url.rsplit("/", 1)[-1],)
+            ).fetchone()
+        params = json.loads(row["params"])
+        self.assertEqual(params["vertical_dimensions"], created["vertical_dimensions"])
+
+    def test_legacy_job_measurements_migrate_without_loss(self):
+        url, headers = self.upload()
+        calibration_value = {
+            "a": [0, 0],
+            "b": [20, 0],
+            "distance": 4,
+            "unit": "m",
+        }
+        saved_overrides = {"r1-door-legacy": {"door_head_height": 1.95}}
+        legacy_params = {
+            "calibration": calibration_value,
+            "vertical_dimensions": {"wall_height": 2.4},
+            "opening_overrides": saved_overrides,
+        }
+        with self.store.connection(True) as conn:
+            conn.execute(
+                "UPDATE jobs SET params=? WHERE id=?",
+                (json.dumps(legacy_params), url.rsplit("/", 1)[-1]),
+            )
+            conn.execute("PRAGMA user_version=1")
+
+        migrated_store = Store(self.cfg)
+        with migrated_store.connection() as conn:
+            row = conn.execute(
+                "SELECT params FROM jobs WHERE id=?", (url.rsplit("/", 1)[-1],)
+            ).fetchone()
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        migrated = json.loads(row["params"])
+        self.assertEqual(version, 2)
+        self.assertEqual(migrated["calibration"], calibration_value)
+        self.assertEqual(
+            migrated["vertical_dimensions"],
+            {
+                "wall_height": 2.4,
+                "door_head_height": 2.05,
+                "window_sill_height": 0.85,
+                "window_head_height": 2.05,
+            },
+        )
+        self.assertEqual(migrated["vertical_dimensions_explicit"], ["wall_height"])
+        self.assertEqual(migrated["opening_overrides"], saved_overrides)
+        status = self.client.get(url, headers=headers).json
+        self.assertEqual(status["vertical_dimensions"], migrated["vertical_dimensions"])
+        self.assertEqual(status["calibration"], calibration_value)
+        self.assertEqual(status["opening_overrides"], saved_overrides)
 
     def test_end_to_end(self):
         url, h = self.segment()
@@ -332,6 +435,35 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(Problem):
             build_scene(np.zeros_like(x), 0.1)
 
+    def test_glb_exports_normals_and_semantic_colors(self):
+        labels = np.full((32, 32), 4, np.uint8)
+        labels[8:24, 8:24] = 1
+        labels[12:16, 14:20] = 3
+        scene, _ = build_scene(labels, 0.05)
+        data = export_scene(scene, "glb")
+        json_length, chunk_type = struct.unpack_from("<I4s", data, 12)
+        self.assertEqual(chunk_type, b"JSON")
+        gltf = json.loads(data[20 : 20 + json_length].decode().rstrip("\x00 "))
+        self.assertTrue(gltf["meshes"])
+        self.assertTrue(
+            all(
+                "NORMAL" in primitive["attributes"]
+                for mesh in gltf["meshes"]
+                for primitive in mesh["primitives"]
+            )
+        )
+        imported = trimesh.load(
+            io.BytesIO(data), file_type="glb", force="scene", process=False
+        )
+        colors = {
+            tuple(color[:3])
+            for mesh in imported.geometry.values()
+            for color in np.asarray(mesh.visual.vertex_colors)
+        }
+        self.assertIn((184, 192, 204), colors)
+        self.assertIn((56, 189, 248), colors)
+        self.assertIn((229, 211, 179), colors)
+
     def test_stair_stepped_window_lintel_keeps_opening(self):
         labels = np.full((36, 36), 4, np.uint8)
         labels[3:33, 3:33] = 1
@@ -369,8 +501,11 @@ class Pipeline(unittest.TestCase):
             )
 
         windows = [mesh for name, mesh in meshes if name.startswith("window_")]
-        self.assertEqual(len(windows), 2)
-        self.assertTrue(all(abs(mesh.extents[1] - 0.035) < 1e-8 for mesh in windows))
+        self.assertEqual(len(windows), 4)
+        self.assertEqual(
+            sorted(round(mesh.extents[1], 3) for mesh in windows),
+            [0.035, 0.035, 1.13, 1.13],
+        )
         self.assertTrue(
             all(
                 np.isfinite(mesh.vertices).all() and mesh.nondegenerate_faces().all()
@@ -478,12 +613,72 @@ class Pipeline(unittest.TestCase):
             all(mesh.is_watertight for mesh in scene.geometry.values())
         )
 
+    def test_cross_tile_wall_runs_refine_supported_edge_noise(self):
+        protrusion = np.zeros((80, 160), np.uint8)
+        protrusion[32:42, 16:144] = 1
+        protrusion[31, 62:67] = 1
+        expected = box(15.5, 31.5, 143.5, 41.5)
+        fitted = fit_boundaries(protrusion)[1]
+        self.assertEqual(fitted.symmetric_difference(expected).area, 0)
+
+        shallow_gap = np.zeros((80, 160), np.uint8)
+        shallow_gap[32:42, 16:144] = 1
+        shallow_gap[32, 62:67] = 0
+        fitted_gap = fit_boundaries(shallow_gap)[1]
+        self.assertEqual(fitted_gap.symmetric_difference(expected).area, 0)
+
+    def test_cross_tile_oblique_run_uses_shared_face_fit(self):
+        angle = np.radians(26.565)
+        direction = np.array([np.cos(angle), np.sin(angle)])
+        normal = np.array([-direction[1], direction[0]])
+        start = np.array([20.2, 24.7])
+        length, thickness = 118.0, 6.0
+        yy, xx = np.mgrid[0:128, 0:160]
+        relative = np.stack((xx, yy), axis=-1) - start
+        along = relative @ direction
+        across = relative @ normal
+        labels = np.zeros((128, 160), np.uint8)
+        labels[
+            (along >= 0)
+            & (along <= length)
+            & (np.abs(across) <= thickness / 2)
+        ] = 1
+
+        raw = footprints(labels)[1]
+        fitted = fit_boundaries(labels)[1]
+        self.assertLess(len(polygons(fitted)[0].exterior.coords), len(polygons(raw)[0].exterior.coords))
+        self.assertLessEqual(raw.hausdorff_distance(fitted), 1.0 + 1e-8)
+        self.assertAlmostEqual(fitted.area, raw.area, delta=length)
+        self.assertTrue(fitted.is_valid)
+
+    def test_shared_junction_and_opening_survive_global_fit(self):
+        junction = np.zeros((112, 144), np.uint8)
+        junction[30:38, 12:132] = 1
+        junction[12:80, 60:68] = 1
+        fitted_junction = fit_boundaries(junction)[1]
+        self.assertEqual(len(polygons(fitted_junction)), 1)
+        self.assertTrue(fitted_junction.covers(Point(64, 34)))
+
+        labels = np.zeros((88, 144), np.uint8)
+        labels[32:44, 12:132] = 1
+        labels[36:40, 62:70] = 2
+        shapes = fit_boundaries(labels)
+        door = polygons(shapes[2])[0]
+        faces = opening_to_wall_faces(door, shapes[1])
+        self.assertTrue(host_ends(door, shapes[1]))
+        self.assertAlmostEqual(
+            np.ptp(np.asarray(door.exterior.coords)[:, 0]), 8.0, delta=0.1
+        )
+        self.assertAlmostEqual(faces.bounds[1], 31.5, delta=0.1)
+        self.assertAlmostEqual(faces.bounds[3], 43.5, delta=0.1)
+
     def test_analytic_wall_rasters_measure_fitting_error(self):
         max_angle_error = 0.0
         max_length_error = 0.0
         max_centerline_shift = 0.0
         max_boundary_displacement = 0.0
-        max_relative_thickness_error = 0.0
+        max_raw_relative_thickness_error = 0.0
+        max_fitted_relative_thickness_error = 0.0
 
         for angle in (0, 26.565, 45, 63.435, 90):
             radians = np.radians(angle)
@@ -526,7 +721,6 @@ class Pipeline(unittest.TestCase):
                     fitted_angle = min(fitted_angle, 180 - fitted_angle)
                     angle_error = abs(fitted_angle - angle)
                     length_error = abs(side_lengths[long_index] - length)
-                    fitted_thickness = side_lengths[1 - long_index]
                     centerline_shift = abs(
                         (
                             np.asarray(fitted.centroid.coords[0])
@@ -536,7 +730,32 @@ class Pipeline(unittest.TestCase):
                         @ normal
                     )
                     boundary_displacement = raw.hausdorff_distance(fitted)
-                    relative_thickness_error = (
+                    raw_thickness = float(
+                        np.median(
+                            interior_widths(
+                                polygons(raw)[0],
+                                start,
+                                direction,
+                                normal,
+                                length,
+                            )
+                        )
+                    )
+                    fitted_thickness = float(
+                        np.median(
+                            interior_widths(
+                                polygons(fitted)[0],
+                                start,
+                                direction,
+                                normal,
+                                length,
+                            )
+                        )
+                    )
+                    raw_relative_thickness_error = (
+                        abs(raw_thickness - thickness) / thickness
+                    )
+                    fitted_relative_thickness_error = (
                         abs(fitted_thickness - thickness) / thickness
                     )
 
@@ -548,9 +767,13 @@ class Pipeline(unittest.TestCase):
                     max_boundary_displacement = max(
                         max_boundary_displacement, boundary_displacement
                     )
-                    max_relative_thickness_error = max(
-                        max_relative_thickness_error,
-                        relative_thickness_error,
+                    max_raw_relative_thickness_error = max(
+                        max_raw_relative_thickness_error,
+                        raw_relative_thickness_error,
+                    )
+                    max_fitted_relative_thickness_error = max(
+                        max_fitted_relative_thickness_error,
+                        fitted_relative_thickness_error,
                     )
                     self.assertAlmostEqual(raw.area, fitted.area, places=7)
                     self.assertLessEqual(angle_error, 2.0)
@@ -564,8 +787,41 @@ class Pipeline(unittest.TestCase):
             f"along_length_error_px={max_length_error:.3f}",
             f"centerline_shift_px={max_centerline_shift:.3f}",
             f"boundary_displacement_px={max_boundary_displacement:.3f}",
-            f"relative_thickness_error={max_relative_thickness_error:.3f}",
+            f"raw_interior_thickness_error={max_raw_relative_thickness_error:.3f}",
+            f"fitted_interior_thickness_error={max_fitted_relative_thickness_error:.3f}",
         )
+
+    def test_thin_diagonal_uses_interior_thickness_not_rectangle_corners(self):
+        angle, thickness, offset, length = 63.435, 2.5, 0.15, 78.0
+        radians = np.radians(angle)
+        direction = np.array([np.cos(radians), np.sin(radians)])
+        normal = np.array([-direction[1], direction[0]])
+        start = np.array([24.15 + offset, 28.35 - offset])
+        yy, xx = np.mgrid[0:128, 0:128]
+        relative = np.stack((xx, yy), axis=-1) - start
+        along, across = relative @ direction, relative @ normal
+        labels = np.zeros((128, 128), np.uint8)
+        labels[
+            (along >= 0)
+            & (along <= length)
+            & (np.abs(across) <= thickness / 2)
+        ] = 1
+
+        raw = footprints(labels)[1]
+        fitted = fit_boundaries(labels)[1]
+        self.assertTrue(raw.equals(fitted))
+
+        raw_widths = interior_widths(
+            polygons(raw)[0], start, direction, normal, length
+        )
+        fitted_widths = interior_widths(
+            polygons(fitted)[0], start, direction, normal, length
+        )
+        raw_median = float(np.median(raw_widths))
+        fitted_median = float(np.median(fitted_widths))
+        self.assertAlmostEqual(raw_median, 2.5372209069, places=6)
+        self.assertAlmostEqual(fitted_median, raw_median, places=8)
+        self.assertAlmostEqual(abs(raw_median - thickness) / thickness, 0.014888, places=5)
 
     def test_diagonal_wall_fit_and_thin_partition_adjacency(self):
         labels = np.zeros((48, 48), np.uint8)
@@ -701,6 +957,7 @@ class Pipeline(unittest.TestCase):
         self.assertAlmostEqual(
             max(mesh.bounds[1, 1] for mesh in default_window_meshes), 2.05
         )
+        self.assertEqual(len(default_window_meshes), 4)
         print(
             "BASELINE valid-openings:",
             "window_width_m=", window_length,
@@ -857,6 +1114,20 @@ class Pipeline(unittest.TestCase):
                     expected_thickness,
                     delta=0.75,
                 )
+                outline = fitted_outline_from_shapes(shapes)
+                outlined_openings = unary_union(
+                    [
+                        Polygon(item["exterior"], item["interiors"])
+                        for group in outline
+                        if group["class_id"] == opening_class
+                        for item in group["polygons"]
+                    ]
+                )
+                self.assertAlmostEqual(
+                    outlined_openings.symmetric_difference(fitted).area,
+                    0.0,
+                    places=7,
+                )
 
                 def to_local(x, y, z=None):
                     x, y = np.asarray(x), np.asarray(y)
@@ -909,6 +1180,7 @@ class Pipeline(unittest.TestCase):
                         mesh for name, mesh in scene.geometry.items()
                         if name.startswith("window_")
                     ]
+                    self.assertEqual(len(window_meshes), 4)
                     self.assertAlmostEqual(
                         min(mesh.bounds[0, 1] for mesh in window_meshes),
                         0.85,
@@ -920,13 +1192,27 @@ class Pipeline(unittest.TestCase):
 
                 expected_corners = np.asarray(fitted.exterior.coords[:-1]) * 0.05
                 for fmt in ("glb", "obj"):
+                    data = export_scene(scene, fmt)
                     imported = trimesh.load(
-                        io.BytesIO(export_scene(scene, fmt)),
+                        io.BytesIO(data),
                         file_type=fmt,
                         force="scene",
                         process=False,
                     )
                     imported_meshes = list(imported.geometry.values())
+                    if fmt == "obj":
+                        imported = trimesh.load(
+                            io.BytesIO(data),
+                            file_type=fmt,
+                            force="scene",
+                            process=True,
+                            split_objects=True,
+                        )
+                        imported_meshes = list(imported.geometry.values())
+                        self.assertTrue(imported_meshes)
+                        self.assertTrue(
+                            all(mesh.is_watertight for mesh in imported_meshes)
+                        )
                     self.assertTrue(
                         all(
                             mesh.nondegenerate_faces().all()
@@ -995,7 +1281,7 @@ class Pipeline(unittest.TestCase):
             for opening, shape, axis, sill, head in specifications:
                 center = np.asarray(shape.centroid.coords[0]) * 0.1
                 vertices = imported_colored_vertices(
-                    imported, fmt, [60, 143, 172], center, 1.0
+                    imported, fmt, [56, 189, 248], center, 1.0
                 )
                 along = vertices[:, 0] * axis[0] + vertices[:, 2] * axis[1]
                 width = float(np.ptp(along))
@@ -1034,10 +1320,10 @@ class Pipeline(unittest.TestCase):
             opening, shape, _, sill, head = specifications[0]
             center = np.asarray(shape.centroid.coords[0]) * 0.1
             before_vertices = imported_colored_vertices(
-                before, fmt, [60, 143, 172], center, 1.0
+                before, fmt, [56, 189, 248], center, 1.0
             )
             after_vertices = imported_colored_vertices(
-                after, fmt, [60, 143, 172], center, 1.0
+                after, fmt, [56, 189, 248], center, 1.0
             )
             self.assertTrue(
                 np.allclose(
@@ -1055,7 +1341,7 @@ class Pipeline(unittest.TestCase):
                     mesh.vertices[
                         np.all(
                             np.asarray(mesh.visual.vertex_colors)[:, :3]
-                            == [112, 117, 120],
+                            == [184, 192, 204],
                             axis=1,
                         )
                     ]
@@ -1088,7 +1374,7 @@ class Pipeline(unittest.TestCase):
             )
 
         invalid = (
-            (dict(dimensions={"wall_height": 1.5}), 422),
+            (dict(dimensions={"wall_height": 1.0}), 422),
             (
                 dict(
                     dimensions={
@@ -1242,7 +1528,15 @@ class Pipeline(unittest.TestCase):
                 "SELECT * FROM jobs WHERE id=?", (url.rsplit("/", 1)[-1],)
             ).fetchone()
         params = json.loads(row["params"])
-        self.assertEqual(params["vertical_dimensions"], {"wall_height": 3.2})
+        self.assertEqual(
+            params["vertical_dimensions"],
+            {
+                "wall_height": 3.2,
+                "door_head_height": 2.05,
+                "window_sill_height": 0.85,
+                "window_head_height": 2.05,
+            },
+        )
         self.assertEqual(
             params["opening_overrides"][new_window["opening_id"]],
             {"window_head_height": 1.8, "window_sill_height": 0.6},
@@ -1268,7 +1562,7 @@ class Pipeline(unittest.TestCase):
             ) as artifact:
                 self.assertEqual(artifact.status_code, 200)
                 vertices = imported_colored_vertices(
-                    artifact.data, fmt, [60, 143, 172], center, 1.0
+                    artifact.data, fmt, [56, 189, 248], center, 1.0
                 )
             levels = np.unique(np.round(vertices[:, 1], 6))
             self.assertTrue(
@@ -1291,3 +1585,9 @@ class Pipeline(unittest.TestCase):
         )
         with self.assertRaises(Problem):
             calibration(dict(a=[1, 1], b=[1, 1], unit="m", distance=2), 40, 40)
+
+
+def test_api_request_logger_does_not_propagate():
+    with tempfile.TemporaryDirectory() as d:
+        app = create_app(Settings(Path(d).resolve()))
+        assert app.logger.propagate is False
