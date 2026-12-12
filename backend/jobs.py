@@ -189,27 +189,39 @@ class Store:
             raise
 
     def claim(self, model_id):
-        with self.connection(True) as conn:
-            row = conn.execute(
-                "SELECT * FROM jobs WHERE state IN ('segment_queued','geometry_queued') AND expires_at>? ORDER BY created,id LIMIT 1",
-                (now(),),
-            ).fetchone()
-            if not row:
-                return None
-            attempt = uuid.uuid4().hex
-            conn.execute(
-                "UPDATE jobs SET state=?,revision=revision+1,attempt=?,deadline=?,model_id=COALESCE(model_id,?) WHERE id=?",
-                (
-                    row["state"].replace("_queued", "_running"),
-                    attempt,
-                    min(now() + self.cfg.deadline, row["expires_at"]),
-                    model_id,
-                    row["id"],
-                ),
-            )
-            return dict(
-                conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
-            )
+        for _ in range(5):
+            try:
+                with self.connection(True) as conn:
+                    row = conn.execute(
+                        "SELECT * FROM jobs WHERE state IN ('segment_queued','geometry_queued') AND expires_at>? ORDER BY created,id LIMIT 1",
+                        (now(),),
+                    ).fetchone()
+                    if not row:
+                        return None
+                    attempt = uuid.uuid4().hex
+                    conn.execute(
+                        "UPDATE jobs SET state=?,revision=revision+1,attempt=?,deadline=?,model_id=COALESCE(model_id,?) WHERE id=?",
+                        (
+                            row["state"].replace("_queued", "_running"),
+                            attempt,
+                            min(now() + self.cfg.deadline, row["expires_at"]),
+                            model_id,
+                            row["id"],
+                        ),
+                    )
+                    return dict(
+                        conn.execute(
+                            "SELECT * FROM jobs WHERE id=?", (row["id"],)
+                        ).fetchone()
+                    )
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in (
+                    sqlite3.SQLITE_BUSY,
+                    sqlite3.SQLITE_LOCKED,
+                ):
+                    raise
+                time.sleep(0.05)
+        return None
 
 
 def calibration(value, w, h):
