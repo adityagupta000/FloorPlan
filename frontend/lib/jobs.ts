@@ -9,14 +9,20 @@ export type Job = {
   available_artifacts: string[];
   error_code: string | null;
   warnings: string[];
-  scale_mode: string | null;
-  scale_m_per_px: number | null;
+  scale_mode: string;
+  scale_m_per_px: number;
+  calibration: {
+    a: [number, number];
+    b: [number, number];
+    distance: number;
+    unit: string;
+  } | null;
   vertical_dimensions: {
     wall_height: number;
     door_head_height: number;
     window_sill_height: number;
     window_head_height: number;
-  } | null;
+  };
   vertical_dimensions_explicit: string[];
   opening_overrides: Record<string, Record<string, number>>;
 };
@@ -85,13 +91,27 @@ export async function api(
 export function endpoint(s: Session, tail = "") {
   return base + "/" + s.id + tail;
 }
-export const palette = [
-  [246, 246, 243],
-  [68, 74, 80],
-  [175, 76, 49],
-  [44, 143, 172],
-  [220, 198, 158],
-];
+export const semanticPalette = {
+  background: { light: "#F6F6F3", dark: "#17191C" },
+  wall: "#B8C0CC",
+  door: "#C76B43",
+  window: "#38BDF8",
+  floor: "#E5D3B3",
+} as const;
+export function paletteForTheme(dark: boolean) {
+  const colors = [
+    dark ? semanticPalette.background.dark : semanticPalette.background.light,
+    semanticPalette.wall,
+    semanticPalette.door,
+    semanticPalette.window,
+    semanticPalette.floor,
+  ];
+  return colors.map((color) => [
+    Number.parseInt(color.slice(1, 3), 16),
+    Number.parseInt(color.slice(3, 5), 16),
+    Number.parseInt(color.slice(5, 7), 16),
+  ]);
+}
 export const classes = ["Background", "Wall", "Door", "Window", "Floor"];
 
 // Encode 8-bit grayscale PNG. Canvas.toBlob emits color pixels, which cannot represent the label contract.
