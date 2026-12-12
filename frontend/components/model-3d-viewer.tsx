@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { HostedOpening, Job } from "@/lib/jobs";
+import { HostedOpening, Job, semanticPalette } from "@/lib/jobs";
 
 type ViewMode = "perspective" | "top" | "front";
 
@@ -20,6 +20,7 @@ export function Model3DViewer({
   const host = useRef<HTMLDivElement>(null);
   const [error, setError] = useState("");
   const [view, setView] = useState<ViewMode>("perspective");
+  const [dark, setDark] = useState(false);
   const [selectedOpening, setSelectedOpening] = useState(
     openings[0]?.opening_id || "",
   );
@@ -28,6 +29,15 @@ export function Model3DViewer({
     if (!openings.some((opening) => opening.opening_id === selectedOpening))
       setSelectedOpening(openings[0]?.opening_id || "");
   }, [openings, selectedOpening]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const update = () => setDark(root.classList.contains("dark"));
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const node = host.current;
@@ -44,21 +54,24 @@ export function Model3DViewer({
       );
       return;
     }
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.NoToneMapping;
 
-    const dark = document.documentElement.classList.contains("dark");
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(dark ? 0x17191c : 0xf1f2f3);
+    scene.background = new THREE.Color(
+      dark ? semanticPalette.background.dark : semanticPalette.background.light,
+    );
     scene.add(
       new THREE.HemisphereLight(
         0xffffff,
         dark ? 0x34404a : 0x9aa5ac,
-        2.25,
+        1.4,
       ),
     );
-    const key = new THREE.DirectionalLight(0xffffff, 2.4);
+    const key = new THREE.DirectionalLight(0xffffff, 1.8);
     key.position.set(6, 10, 8);
     scene.add(key);
-    const fill = new THREE.DirectionalLight(0xcfe8ff, 1.1);
+    const fill = new THREE.DirectionalLight(0xffffff, 0.6);
     fill.position.set(-8, 5, -6);
     scene.add(fill);
 
@@ -100,19 +113,59 @@ export function Model3DViewer({
         gltf.scene.traverse((object) => {
           if (!(object instanceof THREE.Mesh)) return;
           const name = object.name.toLowerCase();
-          let color = 0x777d82;
-          if (name.includes("window")) color = 0x4ba3bd;
-          else if (name.includes("door")) color = 0x9a5b45;
-          else if (name.includes("floor")) color = 0xd4b47a;
+          let color: THREE.ColorRepresentation = semanticPalette.wall;
+          if (name.includes("window")) color = semanticPalette.window;
+          else if (name.includes("door")) color = semanticPalette.door;
+          else if (name.includes("floor")) color = semanticPalette.floor;
           object.material = new THREE.MeshStandardMaterial({
             color,
-            roughness: name.includes("window") ? 0.22 : 0.68,
-            metalness: name.includes("window") ? 0.12 : 0.02,
+            roughness: name.includes("window") ? 0.62 : 0.82,
+            metalness: 0,
+            vertexColors: false,
+            flatShading: true,
             side: THREE.DoubleSide,
           });
         });
 
         scene.add(gltf.scene);
+        const scale = job.scale_m_per_px;
+        const semanticIndicators = new THREE.Group();
+        semanticIndicators.name = "semantic-indicators";
+        for (const opening of openings) {
+          if (opening.kind === "window" && view !== "top") continue;
+          const overlayDepth =
+            opening.kind === "window"
+              ? Math.max(0.025, Math.min(opening.depth_px * scale, 0.06))
+              : opening.depth_px * scale;
+          const indicator = new THREE.Mesh(
+            new THREE.BoxGeometry(
+              opening.width_px * scale,
+              0.008,
+              overlayDepth,
+            ),
+            new THREE.MeshBasicMaterial({
+              color:
+                opening.kind === "door"
+                  ? semanticPalette.door
+                  : semanticPalette.window,
+            }),
+          );
+          indicator.name =
+            opening.kind === "door" ? "door-indicator" : "window-indicator";
+          indicator.rotation.y = -Math.atan2(
+            opening.axis[1],
+            opening.axis[0],
+          );
+          indicator.position.set(
+            opening.center[0] * scale,
+            opening.kind === "door"
+              ? 0.004
+              : job.vertical_dimensions.wall_height + 0.004,
+            opening.center[1] * scale,
+          );
+          semanticIndicators.add(indicator);
+        }
+        scene.add(semanticIndicators);
         const box = new THREE.Box3().setFromObject(gltf.scene);
         const center = box.getCenter(new THREE.Vector3());
         const size = box.getSize(new THREE.Vector3());
@@ -144,9 +197,7 @@ export function Model3DViewer({
           const selected = openings.find(
             (opening) => opening.opening_id === selectedOpening,
           );
-          const scale =
-            job.scale_m_per_px ??
-            5.12 / Math.max(job.width_px, job.height_px);
+          const scale = job.scale_m_per_px;
           let openingCenter = center;
           if (selected) {
             const dimensions = job.vertical_dimensions;
@@ -154,17 +205,14 @@ export function Model3DViewer({
             const bottom =
               selected.kind === "window"
                 ? (overrides.window_sill_height ??
-                  dimensions?.window_sill_height ??
-                  0.85)
+                  dimensions.window_sill_height)
                 : 0;
             const top =
               selected.kind === "door"
                 ? (overrides.door_head_height ??
-                  dimensions?.door_head_height ??
-                  2.05)
+                  dimensions.door_head_height)
                 : (overrides.window_head_height ??
-                  dimensions?.window_head_height ??
-                  2.05);
+                  dimensions.window_head_height);
             const openingWidth = selected.width_px * scale;
             const openingHeight = top - bottom;
             half =
@@ -307,7 +355,7 @@ export function Model3DViewer({
       renderer.domElement.removeEventListener("keydown", keydown);
       renderer.domElement.remove();
     };
-  }, [url, openings, job, view, selectedOpening]);
+  }, [url, openings, job, view, selectedOpening, dark]);
 
   return (
     <>
@@ -345,8 +393,7 @@ export function Model3DViewer({
                 <option key={opening.opening_id} value={opening.opening_id}>
                   {opening.kind} — {(
                     opening.width_px *
-                    (job.scale_m_per_px ??
-                      5.12 / Math.max(job.width_px, job.height_px))
+                    job.scale_m_per_px
                   ).toFixed(3)} m {job.scale_mode || "estimated"}
                 </option>
               ))}

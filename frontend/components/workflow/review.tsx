@@ -6,7 +6,8 @@ import {
   Job,
   Session,
   encodeMask,
-  palette,
+  paletteForTheme,
+  semanticPalette,
   classes,
   HostedOpening,
   OpeningCache,
@@ -54,9 +55,14 @@ export function Review({
   const [mode, setMode] = useState("inspect"),
     [cls, setCls] = useState(1),
     [dirty, setDirty] = useState(false);
-  const [points, setPoints] = useState<Point[]>([]),
-    [distance, setDistance] = useState(""),
-    [unit, setUnit] = useState("m");
+  const [dark, setDark] = useState(false);
+  const [points, setPoints] = useState<Point[]>(() =>
+    job.calibration ? [job.calibration.a, job.calibration.b] : [],
+  );
+  const [distance, setDistance] = useState(
+    () => (job.calibration ? String(job.calibration.distance) : ""),
+  );
+  const [unit, setUnit] = useState(job.calibration?.unit || "m");
   const [openings, setOpenings] = useState<HostedOpening[]>([]);
   const [detachedOpenings, setDetachedOpenings] = useState<DetachedOpening[]>([]);
   const [fittedOutline, setFittedOutline] = useState<FittedOutline[]>([]);
@@ -82,7 +88,8 @@ export function Review({
     [saving, setSaving] = useState(false),
     [ready, setReady] = useState(false);
   const w = job.width_px,
-    h = job.height_px;
+    h = job.height_px,
+    palette = paletteForTheme(dark);
   function paint(data: Uint8Array) {
     const ctx = canvas.current?.getContext("2d");
     if (!ctx) return;
@@ -101,10 +108,10 @@ export function Review({
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
     const colors: Record<number, string> = {
-      1: "#111827",
-      2: "#ef4444",
-      3: "#06b6d4",
-      4: "#d6a86b",
+      1: semanticPalette.wall,
+      2: semanticPalette.door,
+      3: semanticPalette.window,
+      4: semanticPalette.floor,
     };
     ctx.save();
     ctx.lineWidth = 1.5;
@@ -113,9 +120,9 @@ export function Review({
       ctx.strokeStyle = colors[group.class_id] || "#22c55e";
       ctx.fillStyle =
         group.class_id === 1
-          ? "rgba(17,24,39,0.10)"
+          ? semanticPalette.wall + "22"
           : group.class_id === 4
-            ? "rgba(214,168,107,0.10)"
+            ? semanticPalette.floor + "22"
             : "rgba(0,0,0,0)";
       for (const polygon of group.polygons) {
         ctx.beginPath();
@@ -144,6 +151,14 @@ export function Review({
     }
     ctx.restore();
   }
+  useEffect(() => {
+    const root = document.documentElement;
+    const update = () => setDark(root.classList.contains("dark"));
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+    return () => observer.disconnect();
+  }, []);
   useEffect(() => {
     const abort = new AbortController();
     let url = "";
@@ -219,7 +234,7 @@ export function Review({
   useEffect(() => {
     if (outlineView === "outline") paintOutline();
     else if (labels.current) paint(labels.current);
-  }, [outlineView, fittedOutline, w, h]);
+  }, [dark, outlineView, fittedOutline, w, h]);
   function point(e: React.PointerEvent<HTMLCanvasElement>): Point {
     const rect = e.currentTarget.getBoundingClientRect();
     return [
@@ -283,9 +298,12 @@ export function Review({
   const planScale = calibrated
     ? (cal!.distance * distanceFactors[cal!.unit]) /
       Math.hypot(cal!.b[0] - cal!.a[0], cal!.b[1] - cal!.a[1])
-    : 5.12 / Math.max(w, h);
+    : job.scale_m_per_px;
   const selected = openings.find((opening) => opening.opening_id === selectedOpening);
   const selectedOverride = selected ? overrides[selected.opening_id] || {} : {};
+  const savedSelectedOverride = selected
+    ? job.opening_overrides[selected.opening_id] || {}
+    : {};
   const verticalFactor = verticalFactors[verticalUnit];
   const defaultInUnit = (metres: number) =>
     Number((metres / verticalFactor).toPrecision(6)).toString();
@@ -294,19 +312,22 @@ export function Review({
   const effectiveWindowSill = selected?.kind === "window"
     ? inMetres(
         selectedOverride.window_sill_height || dimensions.window_sill_height,
-        0.85,
+        savedSelectedOverride.window_sill_height ??
+          job.vertical_dimensions.window_sill_height,
       )
     : 0;
   const effectiveWindowHead = selected?.kind === "window"
     ? inMetres(
         selectedOverride.window_head_height || dimensions.window_head_height,
-        2.05,
+        savedSelectedOverride.window_head_height ??
+          job.vertical_dimensions.window_head_height,
       )
     : 0;
   const effectiveDoorHead = selected?.kind === "door"
     ? inMetres(
         selectedOverride.door_head_height || dimensions.door_head_height,
-        2.05,
+        savedSelectedOverride.door_head_height ??
+          job.vertical_dimensions.door_head_height,
       )
     : 0;
   const selectedWidth = selected ? selected.width_px * planScale : 0;
@@ -554,7 +575,10 @@ export function Review({
               step="any"
               value={dimensions.wall_height}
               placeholder={
-                "Default " + defaultInUnit(2.5) + " " + verticalUnit
+                "Current " +
+                defaultInUnit(job.vertical_dimensions.wall_height) +
+                " " +
+                verticalUnit
               }
               onChange={(e) =>
                 setDimensions((old) => ({
@@ -573,7 +597,10 @@ export function Review({
               step="any"
               value={dimensions.door_head_height}
               placeholder={
-                "Default " + defaultInUnit(2.05) + " " + verticalUnit
+                "Current " +
+                defaultInUnit(job.vertical_dimensions.door_head_height) +
+                " " +
+                verticalUnit
               }
               onChange={(e) =>
                 setDimensions((old) => ({
@@ -592,7 +619,10 @@ export function Review({
               step="any"
               value={dimensions.window_sill_height}
               placeholder={
-                "Default " + defaultInUnit(0.85) + " " + verticalUnit
+                "Current " +
+                defaultInUnit(job.vertical_dimensions.window_sill_height) +
+                " " +
+                verticalUnit
               }
               onChange={(e) =>
                 setDimensions((old) => ({
@@ -611,7 +641,10 @@ export function Review({
               step="any"
               value={dimensions.window_head_height}
               placeholder={
-                "Default " + defaultInUnit(2.05) + " " + verticalUnit
+                "Current " +
+                defaultInUnit(job.vertical_dimensions.window_head_height) +
+                " " +
+                verticalUnit
               }
               onChange={(e) =>
                 setDimensions((old) => ({
@@ -623,10 +656,13 @@ export function Review({
           </label>
         </div>
         <p>
-          Blank values use the existing defaults: wall 2.50 m, door head 2.05
-          m, window sill 0.85 m, window head 2.05 m. Window structural height
-          is head minus sill; the clear opening is reduced by the two 35 mm
-          rails. Opening width and plan scale are unchanged by height inputs.
+          Blank values retain this job's resolved measurements: wall{" "}
+          {job.vertical_dimensions.wall_height.toFixed(3)} m, door head{" "}
+          {job.vertical_dimensions.door_head_height.toFixed(3)} m, window sill{" "}
+          {job.vertical_dimensions.window_sill_height.toFixed(3)} m, window
+          head {job.vertical_dimensions.window_head_height.toFixed(3)} m.
+          Window frame members are 35 mm where the opening allows; opening
+          bounds and plan scale are unchanged by height inputs.
         </p>
         {detachedOpenings.length > 0 && (
           <div className="controls">
@@ -704,8 +740,11 @@ export function Review({
                 step="any"
                 value={selectedOverride.door_head_height || ""}
                 placeholder={
-                  "Inherit " +
-                  (dimensions.door_head_height || defaultInUnit(2.05)) +
+                  "Current " +
+                  defaultInUnit(
+                    savedSelectedOverride.door_head_height ??
+                      job.vertical_dimensions.door_head_height,
+                  ) +
                   " " +
                   verticalUnit
                 }
@@ -740,8 +779,11 @@ export function Review({
                   step="any"
                   value={selectedOverride.window_sill_height || ""}
                   placeholder={
-                    "Inherit " +
-                    (dimensions.window_sill_height || defaultInUnit(0.85)) +
+                    "Current " +
+                    defaultInUnit(
+                      savedSelectedOverride.window_sill_height ??
+                        job.vertical_dimensions.window_sill_height,
+                    ) +
                     " " +
                     verticalUnit
                   }
@@ -765,8 +807,11 @@ export function Review({
                   step="any"
                   value={selectedOverride.window_head_height || ""}
                   placeholder={
-                    "Inherit " +
-                    (dimensions.window_head_height || defaultInUnit(2.05)) +
+                    "Current " +
+                    defaultInUnit(
+                      savedSelectedOverride.window_head_height ??
+                        job.vertical_dimensions.window_head_height,
+                    ) +
                     " " +
                     verticalUnit
                   }

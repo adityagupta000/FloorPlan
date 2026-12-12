@@ -67,3 +67,6 @@ Code_Export.txt
 pdf.py
 
 # Keep frontend/package-lock.json tracked for reproducible npm ci installs.
+outputs/
+.venv/
+samples/

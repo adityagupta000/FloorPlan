@@ -273,16 +273,10 @@ export function ProcessingWorkflow() {
                 window head{" "}
                 {job.vertical_dimensions?.window_head_height.toFixed(2)} m.
                 {job.vertical_dimensions &&
-                  " Window structural height " +
+                  " Default window structural height " +
                     (
                       job.vertical_dimensions.window_head_height -
                       job.vertical_dimensions.window_sill_height
-                    ).toFixed(2) +
-                    " m; clear height between rails " +
-                    (
-                      job.vertical_dimensions.window_head_height -
-                      job.vertical_dimensions.window_sill_height -
-                      0.07
                     ).toFixed(2) +
                     " m."}
                 {Object.keys(job.opening_overrides || {}).length > 0 &&
@@ -291,7 +285,7 @@ export function ProcessingWorkflow() {
                     "."}
                 {" Plan-level explicit values: " +
                   (job.vertical_dimensions_explicit?.join(", ") || "none") +
-                  ". Remaining elevations use legacy defaults."}
+                  ". Per-opening overrides apply where configured."}
               </p>
               {mesh && (
                 <Model3DViewer
