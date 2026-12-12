@@ -30,6 +30,7 @@ def create_app(config=None):
     app = Flask(__name__)
     app.config.update(MAX_CONTENT_LENGTH=cfg.file_bytes + 65536, MAX_FORM_PARTS=3)
     app.logger.setLevel(logging.INFO)
+    app.logger.propagate = False
     upload_slots = threading.BoundedSemaphore(2)
     prefix = "/api/v1"
     allowed = {

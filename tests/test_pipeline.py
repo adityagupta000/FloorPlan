@@ -1585,3 +1585,9 @@ class Pipeline(unittest.TestCase):
         )
         with self.assertRaises(Problem):
             calibration(dict(a=[1, 1], b=[1, 1], unit="m", distance=2), 40, 40)
+
+
+def test_api_request_logger_does_not_propagate():
+    with tempfile.TemporaryDirectory() as d:
+        app = create_app(Settings(Path(d).resolve()))
+        assert app.logger.propagate is False
