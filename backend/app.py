@@ -12,18 +12,15 @@ from werkzeug.exceptions import HTTPException
 from .config import Settings
 from .images import Problem, decode_upload, read_mask, render_labels
 from .jobs import Store, calibration, digest, now
+from .measurements import DEFAULT_VERTICAL_DIMENSIONS
 from .obj_generator import (
-    DEFAULT_DOOR_HEAD_HEIGHT_M,
-    DEFAULT_WALL_HEIGHT_M,
-    DEFAULT_WINDOW_HEAD_HEIGHT_M,
-    DEFAULT_WINDOW_SILL_HEIGHT_M,
     hosted_openings,
     hosted_openings_from_shapes,
     detached_openings_from_shapes,
     fitted_outline_from_shapes,
-    fit_boundaries,
-    footprints,
     normalize_vertical_inputs,
+    plan_shapes,
+    resolve_vertical_dimensions,
 )
 
 
@@ -98,6 +95,9 @@ def create_app(config=None):
 
     def status(conn, row):
         params = json.loads(row["params"]) if row["params"] else None
+        saved = params or {}
+        saved_dimensions = saved.get("vertical_dimensions", {})
+        saved_calibration = saved.get("calibration")
         kinds = [
             r[0]
             for r in conn.execute(
@@ -119,34 +119,25 @@ def create_app(config=None):
             suitability="needs_review" if row["mask_revision"] else None,
             scale_mode=(
                 "calibrated"
-                if params["calibration"]
+                if saved_calibration
                 else "estimated"
-            )
-            if params
-            else None,
-            scale_m_per_px=(
-                calibration(params["calibration"], row["width"], row["height"])
-                if params
-                else None
             ),
-            vertical_dimensions=(
-                {
-                    "wall_height": DEFAULT_WALL_HEIGHT_M,
-                    "door_head_height": DEFAULT_DOOR_HEAD_HEIGHT_M,
-                    "window_sill_height": DEFAULT_WINDOW_SILL_HEIGHT_M,
-                    "window_head_height": DEFAULT_WINDOW_HEAD_HEIGHT_M,
-                    **params.get("vertical_dimensions", {}),
-                }
-                if params
-                else None
+            scale_m_per_px=calibration(
+                saved_calibration, row["width"], row["height"]
             ),
+            calibration=saved_calibration,
+            vertical_dimensions={
+                **DEFAULT_VERTICAL_DIMENSIONS,
+                **saved_dimensions,
+            },
             vertical_dimensions_explicit=(
-                sorted(params.get("vertical_dimensions", {}).keys())
-                if params
-                else []
+                saved.get(
+                    "vertical_dimensions_explicit",
+                    sorted(saved_dimensions),
+                )
             ),
             opening_overrides=(
-                params.get("opening_overrides", {}) if params else {}
+                saved.get("opening_overrides", {})
             ),
         )
 
@@ -214,10 +205,10 @@ def create_app(config=None):
             path = store.path(conn, row, "labels")
             width, height = row["width"], row["height"]
         labels = read_mask(path, (width, height))
-        shapes = fit_boundaries(labels, footprints(labels))
+        shapes = plan_shapes(labels)
         openings = hosted_openings_from_shapes(shapes, revision)
         detached = detached_openings_from_shapes(shapes, revision)
-        outline = fitted_outline_from_shapes(shapes)
+        outline = fitted_outline_from_shapes(shapes, revision)
         with store.connection() as conn:
             current = owner(conn, job)
             if current["state"] not in ("review", "completed") or current["mask_revision"] != revision:
@@ -241,12 +232,11 @@ def create_app(config=None):
                 row = owner(conn, job)
                 if body != {}:
                     raise Problem("invalid_command")
-                params = None
                 expected = "uploaded"
                 if row["state"] == expected:
                     conn.execute(
-                        "UPDATE jobs SET state=?, revision=revision+1, params=? WHERE id=?",
-                        (stage + "_queued", params, job),
+                        "UPDATE jobs SET state=?, revision=revision+1 WHERE id=?",
+                        (stage + "_queued", job),
                     )
                 elif row["state"] in (stage + "_queued", stage + "_running"):
                     pass
@@ -282,13 +272,15 @@ def create_app(config=None):
             or body["mask_revision"] != row["mask_revision"]
         ):
             raise Problem("revision_conflict", 409)
-        value = body.get("calibration")
+        previous = json.loads(row["params"]) if row["params"] else {}
+        value = body.get("calibration", previous.get("calibration"))
         calibration(value, row["width"], row["height"])
         override_input = body.get("opening_overrides", [])
         if not isinstance(override_input, list):
             raise Problem("invalid_opening_overrides", 422)
         openings = []
-        if override_input:
+        saved_overrides = previous.get("opening_overrides", {})
+        if override_input or saved_overrides:
             if row["state"] != "review":
                 raise Problem("state_conflict", 409)
             with store.connection() as conn:
@@ -300,17 +292,43 @@ def create_app(config=None):
                 read_mask(path, (row["width"], row["height"])),
                 row["mask_revision"],
             )
-        dimensions, opening_overrides = normalize_vertical_inputs(
+        input_dimensions, input_overrides = normalize_vertical_inputs(
             body.get("vertical_unit", "m"),
             body.get("dimensions", {}),
             override_input,
             openings,
             row["mask_revision"],
         )
-        params_dict = dict(calibration=value, mask_revision=row["mask_revision"])
-        if dimensions or opening_overrides:
-            params_dict["vertical_dimensions"] = dimensions
-            params_dict["opening_overrides"] = opening_overrides
+        if previous.get("mask_revision") not in (None, row["mask_revision"]):
+            saved_overrides = {}
+        effective_dimensions = {
+            **DEFAULT_VERTICAL_DIMENSIONS,
+            **previous.get("vertical_dimensions", {}),
+            **input_dimensions,
+        }
+        effective_overrides = {
+            key: dict(values) for key, values in saved_overrides.items()
+        }
+        for opening_id, values in input_overrides.items():
+            effective_overrides.setdefault(opening_id, {}).update(values)
+        resolved = resolve_vertical_dimensions(
+            effective_dimensions,
+            effective_overrides,
+            openings,
+        )
+        params_dict = dict(previous)
+        params_dict.update(
+            calibration=value,
+            mask_revision=row["mask_revision"],
+            vertical_dimensions={
+                key: resolved[key] for key in DEFAULT_VERTICAL_DIMENSIONS
+            },
+            vertical_dimensions_explicit=sorted(
+                set(previous.get("vertical_dimensions_explicit", []))
+                | set(input_dimensions)
+            ),
+            opening_overrides=resolved["opening_overrides"],
+        )
         params = json.dumps(params_dict, sort_keys=True, allow_nan=False)
 
         with store.connection(True) as conn:
