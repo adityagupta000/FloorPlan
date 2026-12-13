@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import re
 import urllib.request
 import numpy as np
 import trimesh
@@ -228,6 +229,18 @@ def main():
                 assert row is not None
                 assert params is not None
                 assert row["mask_revision"] == 2
+                reveal = page.locator('[aria-label="3D model preview"]')
+                reveal.wait_for()
+                assert int(reveal.get_attribute("data-particle-count") or "0") > 0
+                assert float(reveal.get_attribute("data-sampling-setup-ms") or "-1") >= 0
+                expect(reveal).to_have_attribute(
+                    "data-frame-p95-ms", re.compile(r"\d+(?:\.\d)?")
+                )
+                if reveal.get_attribute("data-reveal-playing") == "true":
+                    page.get_by_role("button", name="Skip animation").click()
+                    expect(reveal).to_have_attribute(
+                        "data-reveal-playing", "false", timeout=2000
+                    )
                 with page.expect_download() as download:
                     page.get_by_role("button", name="Download GLB").click()
                 glb = Path(download.value.path()).read_bytes()
@@ -267,6 +280,47 @@ def main():
                 )
                 page.locator('[aria-label="3D model preview"][aria-busy="false"] canvas').wait_for()
                 assert not errors, errors
+
+                reveal = page.locator('[aria-label="3D model preview"]')
+                expect(reveal).to_have_attribute(
+                    "data-reveal-playing", "false", timeout=2000
+                )
+                page.get_by_role("button", name="Perspective").click()
+                expect(reveal).to_have_attribute(
+                    "data-reveal-playing", "false", timeout=2000
+                )
+
+                page.get_by_role("button", name="Fullscreen preview").click()
+                page.keyboard.press("Escape")
+                page.evaluate(
+                    "document.fullscreenElement && document.exitFullscreen()"
+                )
+
+                page.emulate_media(reduced_motion="reduce")
+                page.get_by_role("button", name="Start over").click()
+                page.get_by_label("Floor plan image").set_input_files(
+                    dict(
+                        name="reduced.jpeg",
+                        mimeType="image/jpeg",
+                        buffer=picture("JPEG").getvalue(),
+                    )
+                )
+                page.get_by_role("button", name="Upload plan").click()
+                page.get_by_role("button", name="Run segmentation").click()
+                page.get_by_role(
+                    "button", name="Confirm review and generate"
+                ).wait_for()
+                page.get_by_role(
+                    "button", name="Confirm review and generate"
+                ).click()
+                reduced_reveal = page.locator('[aria-label="3D model preview"]')
+                reduced_reveal.wait_for()
+                expect(reduced_reveal).to_have_attribute(
+                    "data-reveal-playing", "false", timeout=5000
+                )
+                assert not page.get_by_role(
+                    "button", name="Skip animation"
+                ).count()
                 browser.close()
                 print(
                     "PASS: browser JPEG upload, segmentation, scrolled/resized brush target, "
