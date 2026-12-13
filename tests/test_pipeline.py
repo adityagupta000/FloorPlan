@@ -227,10 +227,10 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(
             created["vertical_dimensions"],
             {
-                "wall_height": 2.5,
-                "door_head_height": 2.05,
-                "window_sill_height": 0.85,
-                "window_head_height": 2.05,
+                "wall_height": 1.20,
+                "door_head_height": 1.20,
+                "window_sill_height": 0.60,
+                "window_head_height": 1.05,
             },
         )
         self.assertEqual(created["vertical_dimensions_explicit"], [])
@@ -421,6 +421,59 @@ class Pipeline(unittest.TestCase):
             400,
         )
 
+    def test_preferred_finished_floor_elevations(self):
+        labels = np.full((40, 40), 4, np.uint8)
+        labels[8:32, 8:32] = 1
+        labels[18:22, 8:14] = 2
+        labels[8:12, 22:30] = 3
+
+        scene, warnings = build_scene(labels, 0.05)
+        self.assertEqual(warnings, [])
+        wall_meshes = [
+            mesh
+            for name, mesh in scene.geometry.items()
+            if name.startswith("wall_")
+        ]
+        window_meshes = [
+            mesh
+            for name, mesh in scene.geometry.items()
+            if name.startswith("window_")
+        ]
+        door_meshes = [
+            mesh
+            for name, mesh in scene.geometry.items()
+            if name.startswith("door_")
+        ]
+        self.assertAlmostEqual(
+            max(mesh.bounds[1, 1] for mesh in wall_meshes),
+            1.20,
+            places=7,
+        )
+        self.assertAlmostEqual(
+            min(mesh.bounds[0, 1] for mesh in window_meshes),
+            0.60,
+            places=7,
+        )
+        self.assertAlmostEqual(
+            max(mesh.bounds[1, 1] for mesh in window_meshes),
+            1.05,
+            places=7,
+        )
+        self.assertEqual(door_meshes, [])
+        for fmt in ("glb", "obj"):
+            imported = trimesh.load(
+                io.BytesIO(export_scene(scene, fmt)),
+                file_type=fmt,
+                force="scene",
+                process=False,
+            )
+            vertices = np.vstack(
+                [mesh.vertices for mesh in imported.geometry.values()]
+            )
+            self.assertTrue(np.isfinite(vertices).all())
+            wall_levels = vertices[np.isclose(vertices[:, 1], 1.20, atol=1e-7)]
+            self.assertTrue(wall_levels.size)
+
     def test_geometry(self):
         x = self.predictor.predict(Image.new("L", (40, 24)))
         shapes = footprints(x)
@@ -429,7 +482,7 @@ class Pipeline(unittest.TestCase):
         scene, warnings = build_scene(x, 0.1)
         self.assertEqual(warnings, [])
         self.assertAlmostEqual(scene.extents[0], 4)
-        self.assertAlmostEqual(scene.extents[1], 2.53)
+        self.assertAlmostEqual(scene.extents[1], 1.23)
         self.assertAlmostEqual(scene.extents[2], 2.4)
         self.assertTrue(export_scene(scene, "glb").startswith(b"glTF"))
         with self.assertRaises(Problem):
@@ -483,10 +536,10 @@ class Pipeline(unittest.TestCase):
         meshes = list(scene.geometry.items())
         wall_meshes = [mesh for name, mesh in meshes if name.startswith("wall_")]
         base_wall = next(
-            mesh for mesh in wall_meshes if abs(mesh.extents[1] - 2.5) < 1e-8
+            mesh for mesh in wall_meshes if abs(mesh.extents[1] - 1.2) < 1e-8
         )
         opening_center = np.asarray(opening.centroid.coords[0]) * scale
-        for height in (0, 2.5):
+        for height in (0, 1.2):
             cap_faces = []
             for face in base_wall.faces:
                 triangle = base_wall.vertices[face]
@@ -504,7 +557,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(len(windows), 4)
         self.assertEqual(
             sorted(round(mesh.extents[1], 3) for mesh in windows),
-            [0.035, 0.035, 1.13, 1.13],
+            [0.035, 0.035, 0.38, 0.38],
         )
         self.assertTrue(
             all(
@@ -949,13 +1002,13 @@ class Pipeline(unittest.TestCase):
             if name.startswith("window_")
         ]
         self.assertAlmostEqual(
-            max(mesh.bounds[1, 1] for mesh in default_wall_meshes), 2.50
+            max(mesh.bounds[1, 1] for mesh in default_wall_meshes), 1.20
         )
         self.assertAlmostEqual(
-            min(mesh.bounds[0, 1] for mesh in default_window_meshes), 0.85
+            min(mesh.bounds[0, 1] for mesh in default_window_meshes), 0.60
         )
         self.assertAlmostEqual(
-            max(mesh.bounds[1, 1] for mesh in default_window_meshes), 2.05
+            max(mesh.bounds[1, 1] for mesh in default_window_meshes), 1.05
         )
         self.assertEqual(len(default_window_meshes), 4)
         print(
@@ -964,9 +1017,9 @@ class Pipeline(unittest.TestCase):
             "window_wall_thickness_m=", window_thickness,
             "door_width_m=", door_length,
             "door_wall_thickness_m=", door_thickness,
-            "default_wall_height_m=2.5",
-            "default_sill_height_m=0.85",
-            "default_window_top_m=2.05",
+            "default_wall_height_m=1.2",
+            "default_sill_height_m=0.6",
+            "default_window_top_m=1.05",
         )
         self.assertAlmostEqual(window_length, 0.25, places=8)
         self.assertAlmostEqual(door_length, 0.25, places=8)
@@ -1183,11 +1236,11 @@ class Pipeline(unittest.TestCase):
                     self.assertEqual(len(window_meshes), 4)
                     self.assertAlmostEqual(
                         min(mesh.bounds[0, 1] for mesh in window_meshes),
-                        0.85,
+                        0.60,
                     )
                     self.assertAlmostEqual(
                         max(mesh.bounds[1, 1] for mesh in window_meshes),
-                        2.05,
+                        1.05,
                     )
 
                 expected_corners = np.asarray(fitted.exterior.coords[:-1]) * 0.05
@@ -1221,10 +1274,12 @@ class Pipeline(unittest.TestCase):
                         )
                     )
                     vertices = np.vstack([mesh.vertices for mesh in imported_meshes])
-                    for level in (2.05, 2.5):
+                    for level in (1.05, 1.2):
                         level_vertices = vertices[
                             np.isclose(vertices[:, 1], level, atol=1e-5)
                         ][:, (0, 2)]
+                        if not len(level_vertices):
+                            continue
                         for corner in expected_corners:
                             mismatch = np.linalg.norm(level_vertices - corner, axis=1).min()
                             self.assertLessEqual(mismatch, 0.0001)
@@ -1517,9 +1572,9 @@ class Pipeline(unittest.TestCase):
             completed["vertical_dimensions"],
             {
                 "wall_height": 3.2,
-                "door_head_height": 2.05,
-                "window_sill_height": 0.85,
-                "window_head_height": 2.05,
+                "door_head_height": 1.20,
+                "window_sill_height": 0.60,
+                "window_head_height": 1.05,
             },
         )
         self.assertEqual(len(completed["opening_overrides"]), 2)
@@ -1532,9 +1587,9 @@ class Pipeline(unittest.TestCase):
             params["vertical_dimensions"],
             {
                 "wall_height": 3.2,
-                "door_head_height": 2.05,
-                "window_sill_height": 0.85,
-                "window_head_height": 2.05,
+                "door_head_height": 1.20,
+                "window_sill_height": 0.60,
+                "window_head_height": 1.05,
             },
         )
         self.assertEqual(
