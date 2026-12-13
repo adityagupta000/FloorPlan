@@ -1,10 +1,10 @@
 """Resolved architectural measurement defaults shared across the backend."""
 
 DEFAULT_VERTICAL_DIMENSIONS = {
-    "wall_height": 2.5,
-    "door_head_height": 2.05,
-    "window_sill_height": 0.85,
-    "window_head_height": 2.05,
+    "wall_height": 1.20,
+    "door_head_height": 1.20,
+    "window_sill_height": 0.60,
+    "window_head_height": 1.05,
 }
 LEGACY_VERTICAL_DIMENSIONS = {
     "wall_height": 2.5,

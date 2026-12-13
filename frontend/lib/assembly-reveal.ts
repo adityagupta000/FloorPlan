@@ -1,0 +1,272 @@
+import * as THREE from "three";
+
+export type AssemblyTargets = {
+  targets: Float32Array;
+  colors: Float32Array;
+  starts: Float32Array;
+  controls: Float32Array;
+  delays: Float32Array;
+  durations: Float32Array;
+  sizes: Float32Array;
+  spins: Float32Array;
+  climbSteps: Float32Array;
+  groundY: number;
+  cubeSize: number;
+  count: number;
+  setupMs: number;
+};
+
+type WeightedMesh = {
+  triangles: { a: THREE.Vector3; b: THREE.Vector3; c: THREE.Vector3; area: number }[];
+  area: number;
+  color: THREE.Color;
+};
+
+function mulberry32(seed: number) {
+  let value = seed >>> 0;
+  return () => {
+    value |= 0;
+    value = (value + 0x6d2b79f5) | 0;
+    let t = Math.imul(value ^ (value >>> 15), 1 | value);
+    t = t + Math.imul(t ^ (t >>> 7), 61 | t) ^ t;
+    value = t ^ (t >>> 14);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function buildAssemblyTargets(
+  root: THREE.Object3D,
+  requestedCount = 2500,
+  seed = 0x13579bdf,
+): AssemblyTargets {
+  const started = performance.now();
+  root.updateWorldMatrix(true, true);
+  const weighted: WeightedMesh[] = [];
+  const random = mulberry32(seed);
+  const pointA = new THREE.Vector3();
+  const pointB = new THREE.Vector3();
+  const pointC = new THREE.Vector3();
+  const edgeA = new THREE.Vector3();
+  const edgeB = new THREE.Vector3();
+  const normal = new THREE.Vector3();
+
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh) || !object.geometry) return;
+    const geometry = object.geometry;
+    const position = geometry.getAttribute("position");
+    if (!position) return;
+    const index = geometry.index;
+    const triangleCount = index ? index.count / 3 : position.count / 3;
+    const triangles: WeightedMesh["triangles"] = [];
+    let meshArea = 0;
+    for (let t = 0; t < triangleCount; t++) {
+      const ia = index ? index.getX(t * 3) : t * 3;
+      const ib = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+      const ic = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+      pointA.fromBufferAttribute(position, ia).applyMatrix4(object.matrixWorld);
+      pointB.fromBufferAttribute(position, ib).applyMatrix4(object.matrixWorld);
+      pointC.fromBufferAttribute(position, ic).applyMatrix4(object.matrixWorld);
+      edgeA.subVectors(pointB, pointA);
+      edgeB.subVectors(pointC, pointA);
+      const area = normal.crossVectors(edgeA, edgeB).length() * 0.5;
+      if (!Number.isFinite(area) || area <= 1e-10) continue;
+      triangles.push({
+        a: pointA.clone(),
+        b: pointB.clone(),
+        c: pointC.clone(),
+        area,
+      });
+      meshArea += area;
+    }
+    if (!triangles.length) return;
+
+    let color = new THREE.Color("#B8C0CC");
+    const name = object.name.toLowerCase();
+    if (name.includes("window")) color = new THREE.Color("#38BDF8");
+    else if (name.includes("door")) color = new THREE.Color("#C76B43");
+    else if (name.includes("floor")) color = new THREE.Color("#E5D3B3");
+    if (
+      object.material &&
+      "color" in (Array.isArray(object.material)
+        ? object.material[0]
+        : object.material)
+    ) {
+      const material = Array.isArray(object.material)
+        ? object.material[0]
+        : object.material;
+      if (material instanceof THREE.MeshStandardMaterial)
+        color = material.color.clone();
+    }
+    weighted.push({ triangles, area: meshArea, color });
+  });
+
+  const totalArea = weighted.reduce((sum, mesh) => sum + mesh.area, 0);
+  if (!weighted.length || totalArea <= 0) {
+    return {
+      targets: new Float32Array(0),
+      colors: new Float32Array(0),
+      starts: new Float32Array(0),
+      controls: new Float32Array(0),
+      delays: new Float32Array(0),
+      durations: new Float32Array(0),
+      sizes: new Float32Array(0),
+      spins: new Float32Array(0),
+      climbSteps: new Float32Array(0),
+      groundY: 0,
+      cubeSize: 0,
+      count: 0,
+      setupMs: performance.now() - started,
+    };
+  }
+
+  const count = Math.max(300, Math.min(requestedCount, 2500));
+  const minimumPerMesh = 10;
+  const allocations = new Array(weighted.length).fill(0);
+  let allocated = 0;
+  for (let i = 0; i < weighted.length; i++) {
+    const meshCount = Math.min(
+      minimumPerMesh,
+      Math.max(1, Math.floor(count / weighted.length)),
+    );
+    allocations[i] = meshCount;
+    allocated += meshCount;
+  }
+  let remaining = count - allocated;
+  if (remaining > 0) {
+    const cumulative: number[] = [];
+    let running = 0;
+    for (const mesh of weighted) {
+      running += mesh.area / totalArea;
+      cumulative.push(running);
+    }
+    for (let i = 0; i < remaining; i++) {
+      const pick = random();
+      let meshIndex = weighted.length - 1;
+      for (let j = 0; j < cumulative.length; j++) {
+        if (pick <= cumulative[j]) {
+          meshIndex = j;
+          break;
+        }
+      }
+      allocations[meshIndex]++;
+    }
+  }
+
+  const box = new THREE.Box3();
+  weighted.forEach((mesh) =>
+    mesh.triangles.forEach((triangle) =>
+      box.expandByPoint(triangle.a).expandByPoint(triangle.b).expandByPoint(triangle.c),
+    ),
+  );
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const radius = Math.max(size.length(), 0.001);
+  const cubeSize = THREE.MathUtils.clamp(radius * 0.012, 0.018, 0.09);
+  const targets = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 3);
+  const starts = new Float32Array(count * 3);
+  const controls = new Float32Array(count * 3);
+  const delays = new Float32Array(count);
+  const durations = new Float32Array(count);
+  const sizes = new Float32Array(count);
+  const spins = new Float32Array(count);
+  const climbSteps = new Float32Array(count);
+  let offset = 0;
+
+  for (let meshIndex = 0; meshIndex < weighted.length; meshIndex++) {
+    const mesh = weighted[meshIndex];
+    let meshTriangleArea = 0;
+    const triangleCumulative: number[] = [];
+    for (const triangle of mesh.triangles) {
+      meshTriangleArea += triangle.area;
+      triangleCumulative.push(meshTriangleArea);
+    }
+    for (let i = 0; i < allocations[meshIndex]; i++) {
+      const pick = random() * meshTriangleArea;
+      let triangleIndex = mesh.triangles.length - 1;
+      for (let j = 0; j < triangleCumulative.length; j++) {
+        if (pick <= triangleCumulative[j]) {
+          triangleIndex = j;
+          break;
+        }
+      }
+      const triangle = mesh.triangles[triangleIndex];
+      const r1 = Math.sqrt(random());
+      const r2 = random();
+      const a = 1 - r1;
+      const b = r1 * (1 - r2);
+      const c = r1 * r2;
+      const tx = triangle.a.x * a + triangle.b.x * b + triangle.c.x * c;
+      const ty = triangle.a.y * a + triangle.b.y * b + triangle.c.y * c;
+      const tz = triangle.a.z * a + triangle.b.z * b + triangle.c.z * c;
+      const ti = offset * 3;
+      targets[ti] = tx;
+      targets[ti + 1] = ty;
+      targets[ti + 2] = tz;
+      colors[ti] = mesh.color.r;
+      colors[ti + 1] = mesh.color.g;
+      colors[ti + 2] = mesh.color.b;
+
+      const footprintX = size.x > 0
+        ? THREE.MathUtils.clamp((tx - box.min.x) / size.x, 0, 1)
+        : 0.5;
+      const footprintZ = size.z > 0
+        ? THREE.MathUtils.clamp((tz - box.min.z) / size.z, 0, 1)
+        : 0.5;
+      const patchX = THREE.MathUtils.clamp(
+        box.min.x + footprintX * size.x + (random() - 0.5) * radius * 0.12,
+        box.min.x - size.x * 0.08,
+        box.max.x + size.x * 0.08,
+      );
+      const patchZ = THREE.MathUtils.clamp(
+        box.min.z + footprintZ * size.z + (random() - 0.5) * radius * 0.12,
+        box.min.z - size.z * 0.08,
+        box.max.z + size.z * 0.08,
+      );
+      starts[ti] = patchX;
+      starts[ti + 1] = box.min.y + cubeSize * 0.5;
+      starts[ti + 2] = patchZ;
+      controls[ti] =
+        starts[ti] * 0.35 + tx * 0.65 + (random() - 0.5) * radius * 0.04;
+      controls[ti + 1] =
+        box.min.y + cubeSize * 0.5 + cubeSize * (0.15 + random() * 0.25);
+      controls[ti + 2] =
+        starts[ti + 2] * 0.35 + tz * 0.65 + (random() - 0.5) * radius * 0.04;
+
+      const heightNormalized =
+        size.y > 0 ? Math.max(0, Math.min(1, (ty - box.min.y) / size.y)) : 0;
+      const section =
+        Math.abs(Math.round(tx / Math.max(size.x / 5, 0.001))) +
+        Math.abs(Math.round(tz / Math.max(size.z / 5, 0.001)));
+      delays[offset] =
+        heightNormalized * 0.62 +
+        (section % 5) * 0.055 +
+        random() * 0.16;
+      durations[offset] = 1.7 + random() * 0.65;
+      climbSteps[offset] = THREE.MathUtils.clamp(
+        Math.ceil(Math.max(0, ty - box.min.y) / cubeSize),
+        1,
+        120,
+      );
+      sizes[offset] = 0.72 + random() * 0.56;
+      spins[offset] = (random() - 0.5) * 1.4;
+      offset++;
+    }
+  }
+
+  return {
+    targets,
+    colors,
+    starts,
+    controls,
+    delays,
+    durations,
+    sizes,
+    spins,
+    climbSteps,
+    groundY: box.min.y,
+    cubeSize,
+    count: offset,
+    setupMs: performance.now() - started,
+  };
+}

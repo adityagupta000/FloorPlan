@@ -104,11 +104,12 @@ export function ProcessingWorkflow() {
     }
     const abort = new AbortController();
     api(endpoint(session, "/openings"), session, { signal: abort.signal })
-      .then((response) =>
-        response.json() as Promise<{
-          mask_revision: number;
-          openings: HostedOpening[];
-        }>,
+      .then(
+        (response) =>
+          response.json() as Promise<{
+            mask_revision: number;
+            openings: HostedOpening[];
+          }>,
       )
       .then((data) => {
         if (data.mask_revision !== maskRevision)
@@ -290,6 +291,7 @@ export function ProcessingWorkflow() {
               {mesh && (
                 <Model3DViewer
                   url={mesh}
+                  identity={`${job.job_id}:${job.revision}:${job.mask_revision}`}
                   openings={openings}
                   job={job}
                 />
