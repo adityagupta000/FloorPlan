@@ -7,17 +7,48 @@ boundary outline from the same bounded fitting result used for geometry.
 Completed models provide perspective, top-down orthographic, and
 selected-opening front orthographic inspection views.
 
-## Run locally with your checkpoint
+## Run privately with a trained checkpoint
 
-Use Linux (or Docker on Windows/macOS), Docker Compose, and a **trusted** compatible five-class checkpoint. Obtain its SHA-256 from your trusted model release. The original training export uses a dictionary containing model_state_dict. Keep the file outside this source tree, readable by container UID 10001. There is no bundled model or inference fallback.
+Use Linux (or Docker on Windows/macOS), Docker Compose, and the **trusted** compatible five-class checkpoint supplied by the operator. The model is proprietary and is not part of the repository or build context. Keep the approximately 856 MB file outside the checkout and outside the `floorplan3d_jobs` volume.
+
+Place the regular file at an operator-controlled private path, for example:
 
 ```sh
-export FP_CHECKPOINT=/absolute/path/to/best_model.pth
-export FP_CHECKPOINT_SHA256="REPLACE_WITH_TRUSTED_SHA256"
-docker compose up --build
+# Linux/macOS
+FP_CHECKPOINT=/private/models/best_model.pth
+
+# Windows PowerShell
+$env:FP_CHECKPOINT="C:/private/models/best_model.pth"
 ```
 
-Replace both placeholders. Open http://localhost:3000 and check http://localhost:3000/api/v1/health/ready. If the worker stays unready, check its logs for mismatched weights or storage permissions. The default is four rotations and legacy stretch preprocessing; validation can select fit or one pass. The model is loaded only in the worker. Compose's named volume persists jobs. Frontend and API deploy together; the old filename API is retired.
+Verify that it is a regular file and obtain the SHA-256 independently from the trusted model release. Verify the candidate file locally before starting Docker:
+
+```sh
+# Linux/macOS
+test -f "$FP_CHECKPOINT"
+sha256sum "$FP_CHECKPOINT"
+
+# Windows PowerShell
+Test-Path -PathType Leaf $env:FP_CHECKPOINT
+(Get-FileHash $env:FP_CHECKPOINT -Algorithm SHA256).Hash
+```
+
+Set `FP_CHECKPOINT` to that absolute path and `FP_CHECKPOINT_SHA256` to the trusted release digest:
+
+```sh
+export FP_CHECKPOINT=/private/models/best_model.pth
+export FP_CHECKPOINT_SHA256="REPLACE_WITH_TRUSTED_SHA256"
+export FP_CPU_THREADS=2
+docker compose up -d --build web api worker
+```
+
+PowerShell users can set the corresponding `$env:` variables, export none of them into source control, and use the same Compose command. Docker Compose mounts the file read-only at `/models/checkpoint.pth` only in the `worker` service. Compose refuses to create a missing host directory for this bind. The host file must be readable by container UID `10001`; a typical private installation uses a dedicated model group or narrowly granted ACL rather than making the checkout or `/models` directory broadly readable.
+
+The API and web containers do not receive the checkpoint mount. The worker verifies the open file digest before deserialization, loads weights only, constructs the architecture and requires a strict state-dictionary match. A mismatch, unreadable file or missing file prevents the worker from loading the model.
+
+Open http://localhost:3000 and check http://localhost:3000/api/v1/health/ready. Only the worker loads the checkpoint. While it is running, a server administrator with host or container privileges can read the mounted file and process memory, and can inspect private job state on the jobs volume; normal HTTP clients receive only job-scoped artifacts and public frontend assets.
+
+Protect the host disk with supported full-disk or volume encryption, encrypt backups, and keep recovery-key custody separate from ordinary server credentials. Restore backups only with the matching trusted checkpoint and code/configuration. There is no bundled model, download, fallback weight or public model route.
 
 ## Native development
 

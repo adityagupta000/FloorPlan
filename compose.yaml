@@ -10,9 +10,22 @@ services:
     build: {context: ., dockerfile: backend/Dockerfile, target: worker}
     restart: unless-stopped
     init: true
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        test -f "$$FP_CHECKPOINT" ||
+        { echo "FloorPlan3D checkpoint is missing or is not a regular file: $$FP_CHECKPOINT" >&2; exit 66; };
+        test -r "$$FP_CHECKPOINT" ||
+        { echo "FloorPlan3D checkpoint is unreadable by worker UID 10001: $$FP_CHECKPOINT" >&2; exit 77; };
+        exec python -m backend.worker
     volumes:
       - jobs:/data
-      - ${FP_CHECKPOINT:?Set absolute host checkpoint path}:/models/checkpoint.pth:ro
+      - type: bind
+        source: ${FP_CHECKPOINT:?Set absolute host checkpoint path}
+        target: /models/checkpoint.pth
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       FP_CHECKPOINT: /models/checkpoint.pth
       FP_CHECKPOINT_SHA256: ${FP_CHECKPOINT_SHA256:?Set approved SHA256}
