@@ -850,11 +850,12 @@ def plan_shapes(labels, regularize=True):
     if regularize:
         report = {}
         try:
-            result = regularize_labels(labels, report=report)
+            result = regularize_labels(labels)
         except Exception:
             logger.exception("regularize_failed")
             result = None
         if result is not None:
+            report = result.report
             logger.info("regularized %s", result.report)
             return result.shapes
         logger.info("regularize_declined %s", report)
