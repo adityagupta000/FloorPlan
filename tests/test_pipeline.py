@@ -1226,7 +1226,10 @@ class Pipeline(unittest.TestCase):
                     self.assertAlmostEqual(end_points[:, 1].min(), expected_faces[0], places=7)
                     self.assertAlmostEqual(end_points[:, 1].max(), expected_faces[1], places=7)
 
-                scene, warnings = build_scene(labels, 0.05)
+                # This test pins the builder's opening fit to the *original* boundary fit (corners
+                # are compared to 1e-4 m), so build from those shapes explicitly. Regularized
+                # geometry deliberately idealizes the mask and has its own tests.
+                scene, warnings = build_scene_from_shapes(shapes, 0.05)
                 self.assertNotIn("unattached_opening", warnings)
                 if opening_class == 3:
                     window_meshes = [
