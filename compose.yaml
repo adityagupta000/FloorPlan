@@ -13,10 +13,10 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
-        test -f "$FP_CHECKPOINT" ||
-        { echo "FloorPlan3D checkpoint is missing or is not a regular file: $FP_CHECKPOINT" >&2; exit 66; };
-        test -r "$FP_CHECKPOINT" ||
-        { echo "FloorPlan3D checkpoint is unreadable by worker UID 10001: $FP_CHECKPOINT" >&2; exit 77; };
+        test -f "$$FP_CHECKPOINT" ||
+        { echo "FloorPlan3D checkpoint is missing or is not a regular file: $$FP_CHECKPOINT" >&2; exit 66; };
+        test -r "$$FP_CHECKPOINT" ||
+        { echo "FloorPlan3D checkpoint is unreadable by worker UID 10001: $$FP_CHECKPOINT" >&2; exit 77; };
         exec python -m backend.worker
     volumes:
       - jobs:/data
