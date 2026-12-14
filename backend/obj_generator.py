@@ -4,6 +4,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+import logging
 import numpy as np
 import trimesh
 from shapely import (
@@ -17,7 +18,7 @@ from shapely import (
 from shapely.geometry import LineString, Polygon
 from shapely.ops import polygonize, transform as transform_geometry
 from .images import Problem, read_mask, validate_labels
-from .regularize import regularize_labels
+from .regularize import PlanShapes, regularize_labels
 from .measurements import (
     DEFAULT_VERTICAL_DIMENSIONS,
     ESTIMATED_LONGEST_SIDE_M,
@@ -26,6 +27,7 @@ from .measurements import (
     WINDOW_FRAME_MEMBER_M,
 )
 
+logger = logging.getLogger(__name__)
 MAX_RUNS = 45_000
 MAX_PARTS = 4_000
 MAX_FACES = 500_000
@@ -841,11 +843,21 @@ def plan_shapes(labels, regularize=True):
 
     Opening ids hash the opening geometry, so every caller must use this same function or
     ids shown in review will not match the ids the geometry stage looks up.
+
+    Regularization is an improvement, never a requirement: if it declines the plan (the
+    reason is logged) or fails for any reason, the original geometry is used.
     """
     if regularize:
-        result = regularize_labels(labels)
+        report = {}
+        try:
+            result = regularize_labels(labels, report=report)
+        except Exception:
+            logger.exception("regularize_failed")
+            result = None
         if result is not None:
+            logger.info("regularized %s", result.report)
             return result.shapes
+        logger.info("regularize_declined %s", report)
     return fit_boundaries(labels, footprints(labels))
 
 
@@ -1124,9 +1136,23 @@ def normalize_vertical_inputs(unit, dimensions, overrides, openings, mask_revisi
 
 def build_scene(labels, scale, dimensions=None, opening_overrides=None, mask_revision=1):
     shapes = plan_shapes(labels)
-    return build_scene_from_shapes(
-        shapes, scale, dimensions, opening_overrides, mask_revision
-    )
+    try:
+        scene, warnings = build_scene_from_shapes(
+            shapes, scale, dimensions, opening_overrides, mask_revision
+        )
+    except Problem as problem:
+        if not isinstance(shapes, PlanShapes):
+            raise
+        # A regularized plan must never turn a buildable plan into a failed job.
+        logger.warning("regularized_build_failed %s; using original geometry", problem.code)
+        shapes = plan_shapes(labels, regularize=False)
+        return build_scene_from_shapes(
+            shapes, scale, dimensions, opening_overrides, mask_revision
+        )
+    skipped = getattr(shapes, "report", {}).get("openings_skipped", 0)
+    if skipped:
+        warnings = sorted({*warnings, "openings_not_placed"})
+    return scene, warnings
 
 
 def build_scene_from_shapes(
@@ -1148,8 +1174,11 @@ def build_scene_from_shapes(
         for part in polygons(shape):
             if len(scene.geometry) >= MAX_PARTS or len(part.exterior.coords) > MAX_RUNS:
                 raise Problem("geometry_limit", 422)
-            part = part.simplify(0, preserve_topology=True)
-            part = remove_repeated_points(part, tolerance=1e-12)
+            # Vertices that are collinear only up to floating-point noise (any edge that is not
+            # axis-aligned) and duplicates ~1e-8 px apart become zero-area triangles once scaled
+            # to metres. 1e-6 / 1e-4 px are still far below any real feature.
+            part = part.simplify(1e-6, preserve_topology=True)
+            part = remove_repeated_points(part, tolerance=1e-4)
             if not part.is_valid:
                 raise Problem("invalid_geometry", 422)
             mesh = trimesh.creation.extrude_polygon(
@@ -1183,7 +1212,7 @@ def build_scene_from_shapes(
         shapes[1].difference(
             unary_union(
                 [
-                    opening.buffer(OPENING_CUT_OVERLAP_M / scale)
+                    opening.buffer(OPENING_CUT_OVERLAP_M / scale, join_style="mitre")
                     for opening in fitted_openings
                 ]
             )
