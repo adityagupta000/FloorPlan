@@ -1,5 +1,27 @@
 # Implementation and qualification handoff
 
+## Phase 4 model qualification status
+
+- Real checkpoint path and trusted digest: verified outside the checkout.
+- Effective identity: `bd08440399f022326bbe4f88524bab97ac5bed4f5f03a84b011ecbf6cecab9ed:stretch:4:cpu`.
+- Strict hash/state loading and built-in warm-up: passed.
+- Runtime mask: uint8, IDs 0–4, source-orientation dimensions preserved.
+- Private sample first inference: `6.316057 s`; repeated median `5.887264 s`,
+  mean `5.952164 s`, range `5.682688–6.316057 s` on the target host/container.
+- Load plus built-in warm-up: `34.360574 s`.
+- Cold HTTPS readiness: `25.422 s`.
+- One staged real plan: upload `2.338 s`, upload-to-review `8.697 s`,
+  geometry `4.107 s`, segment worker publication `5.581 s`, geometry worker
+  publication `1.138 s`.
+- Holdout quality: blocked; no permissioned holdout manifest or aligned
+  canonical-source class-ID masks were supplied.
+- Training class order remains untrusted for a released model until an
+  independently signed training configuration or release record supplies it.
+- Existing quality helpers: `training.metrics.counts`, `report`, `structures`,
+  `training.confusion.evaluate` and `training.compare.main` are present.
+  Dataset XML parsing is in `training.xml_to_mask`; no private holdout data
+  or class-ID evaluation artifacts are stored in Git.
+
 ## Phase 3 persistence status
 
 The maintenance snapshot preserves the source SQLite `PRAGMA user_version`,
