@@ -17,30 +17,29 @@ const steps = [
 
 export function StepIndicator({ currentStep }: StepIndicatorProps) {
   return (
-    <div className="flex items-center justify-center mb-12">
-      <div className="flex items-center gap-4 sm:gap-6">
+    <nav aria-label="Conversion progress" className="workflow-progress">
+      <ol>
         {steps.map((step, index) => {
           const isCompleted = currentStep > step.number
           const isCurrent = currentStep === step.number
           const Icon = step.icon
 
           return (
-            <div key={step.number} className="flex items-center gap-4 sm:gap-6">
-              <div className="flex flex-col items-center gap-2">
+            <li key={step.number} aria-current={isCurrent ? "step" : undefined}>
+              <div className="workflow-step">
                 <div
                   className={cn(
-                    "flex items-center justify-center w-12 h-12 rounded-full border-2 transition-all duration-300",
-                    isCompleted && "border-primary bg-primary text-primary-foreground",
-                    isCurrent && "border-primary bg-primary/20 text-primary",
-                    !isCompleted && !isCurrent && "border-border bg-secondary text-muted-foreground",
+                    "workflow-step-icon",
+                    isCompleted && "is-complete",
+                    isCurrent && "is-current",
                   )}
                 >
                   {isCompleted ? <Check className="w-5 h-5" /> : <Icon className="w-5 h-5" />}
                 </div>
                 <span
                   className={cn(
-                    "text-xs font-medium transition-colors",
-                    isCurrent ? "text-primary" : "text-muted-foreground",
+                    "workflow-step-label",
+                    isCurrent && "is-current",
                   )}
                 >
                   {step.label}
@@ -51,15 +50,15 @@ export function StepIndicator({ currentStep }: StepIndicatorProps) {
               {index < steps.length - 1 && (
                 <div
                   className={cn(
-                    "hidden sm:block w-16 lg:w-24 h-0.5 transition-colors duration-300",
-                    currentStep > step.number ? "bg-primary" : "bg-border",
+                    "workflow-step-line",
+                    currentStep > step.number && "is-complete",
                   )}
                 />
               )}
-            </div>
+            </li>
           )
         })}
-      </div>
-    </div>
+      </ol>
+    </nav>
   )
 }
