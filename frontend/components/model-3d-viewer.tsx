@@ -231,6 +231,7 @@ export function Model3DViewer({
   const host = useRef<HTMLDivElement>(null);
   const runtimeRef = useRef<Runtime | null>(null);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
   const [revealPlaying, setRevealPlaying] = useState(false);
   const [view, setView] = useState<ViewMode>("perspective");
   const [dark, setDark] = useState(false);
@@ -282,12 +283,14 @@ export function Model3DViewer({
     if (!node) return;
     node.setAttribute("aria-busy", "true");
     setError("");
+    setLoading(true);
     setRevealPlaying(false);
 
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true });
     } catch {
+      setLoading(false);
       setError(
         "3D preview unavailable on this device. The model can still be downloaded.",
       );
@@ -759,6 +762,7 @@ export function Model3DViewer({
         reducedMotion.addEventListener("change", onMotionChange);
         runtimeRef.current = runtime;
         startReveal();
+        setLoading(false);
 
         renderer.setAnimationLoop(() => {
           runtime.controls.update();
@@ -778,7 +782,11 @@ export function Model3DViewer({
       },
       undefined,
       () => {
-        if (active) setError("Model preview could not be loaded.");
+        if (active) {
+          setLoading(false);
+          node.setAttribute("aria-busy", "false");
+          setError("Model preview could not be loaded.");
+        }
       },
     );
 
@@ -808,20 +816,22 @@ export function Model3DViewer({
         node.style.width = inlineWidth;
         node.style.maxWidth = inlineMaxWidth;
       }
-      requestAnimationFrame(() => {
-        renderer.setSize(node.clientWidth, node.clientHeight);
-        if (runtime.camera instanceof THREE.PerspectiveCamera) {
-          runtime.camera.aspect =
-            node.clientWidth / Math.max(node.clientHeight, 1);
-        } else {
-          const aspect =
-            node.clientWidth / Math.max(node.clientHeight, 1);
-          runtime.camera.left = -runtime.camera.top * aspect;
-          runtime.camera.right = runtime.camera.top * aspect;
-        }
-        runtime.camera.updateProjectionMatrix();
-        renderer.render(scene, runtime.camera);
-      });
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          renderer.setSize(node.clientWidth, node.clientHeight);
+          if (runtime.camera instanceof THREE.PerspectiveCamera) {
+            runtime.camera.aspect =
+              node.clientWidth / Math.max(node.clientHeight, 1);
+          } else {
+            const aspect =
+              node.clientWidth / Math.max(node.clientHeight, 1);
+            runtime.camera.left = -runtime.camera.top * aspect;
+            runtime.camera.right = runtime.camera.top * aspect;
+          }
+          runtime.camera.updateProjectionMatrix();
+          renderer.render(scene, runtime.camera);
+        }),
+      );
     };
     document.addEventListener("fullscreenchange", onFullscreenChange);
 
@@ -871,7 +881,7 @@ export function Model3DViewer({
 
   return (
     <>
-      <div className="controls" aria-label="3D view controls">
+      <div className="viewer-controls" aria-label="3D view controls">
         <button
           type="button"
           aria-pressed={view === "perspective"}
@@ -914,29 +924,42 @@ export function Model3DViewer({
       </div>
       <div
         ref={host}
-        style={{ height: 360, maxWidth: "100%", width: "100%" }}
+        className="model-viewer"
         aria-label="3D model preview"
         data-reveal-playing={revealPlaying ? "true" : "false"}
       />
-      {revealPlaying && (
+      {loading && !error && (
+        <p className="viewer-status" role="status">
+          Preparing 3D preview…
+        </p>
+      )}
+      {error && (
+        <p className="viewer-error" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="viewer-actions">
+        {revealPlaying && (
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => runtimeRef.current?.skipReveal?.()}
+          >
+            Skip animation
+          </button>
+        )}
         <button
           type="button"
-          onClick={() => runtimeRef.current?.skipReveal?.()}
+          className="secondary"
+          onClick={() =>
+            host.current
+              ?.requestFullscreen()
+              .catch(() => setError("Fullscreen unavailable"))
+          }
         >
-          Skip animation
+          Fullscreen preview
         </button>
-      )}
-      {error && <p role="alert">{error}</p>}
-      <button
-        type="button"
-        onClick={() =>
-          host.current
-            ?.requestFullscreen()
-            .catch(() => setError("Fullscreen unavailable"))
-        }
-      >
-        Fullscreen preview
-      </button>
+      </div>
     </>
   );
 }

@@ -21,9 +21,11 @@ export function ProcessingWorkflow() {
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [mesh, setMesh] = useState(""),
+    [meshLoading, setMeshLoading] = useState(false),
     [source, setSource] = useState(""),
     [openings, setOpenings] = useState<HostedOpening[]>([]),
     [openingCache, setOpeningCache] = useState<OpeningCache | null>(null);
+  const [downloadError, setDownloadError] = useState("");
   const generation = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const pending = Boolean(job && /_(queued|running)$/.test(job.state));
@@ -71,6 +73,8 @@ export function ProcessingWorkflow() {
     if (!session) return;
     const abort = new AbortController();
     let url = "";
+    setMeshLoading(completed);
+    setDownloadError("");
     (async () => {
       const r = await api(
         endpoint(session, completed ? "/artifacts/glb" : "/artifacts/source"),
@@ -83,7 +87,12 @@ export function ProcessingWorkflow() {
         (completed ? setMesh : setSource)(url);
       }
     })().catch((e) => {
-      if (!abort.signal.aborted) setError(e.message);
+      if (!abort.signal.aborted) {
+        if (completed) setMeshLoading(false);
+        setError(e.message);
+      }
+    }).finally(() => {
+      if (!abort.signal.aborted && completed) setMeshLoading(false);
     });
     return () => {
       abort.abort();
@@ -136,6 +145,7 @@ export function ProcessingWorkflow() {
     setFile(null);
     setError("");
     setMesh("");
+    setMeshLoading(false);
     setSource("");
     setOpenings([]);
     setOpeningCache(null);
@@ -200,6 +210,7 @@ export function ProcessingWorkflow() {
   }
   async function download(kind: string) {
     if (!session) return;
+    setDownloadError("");
     try {
       const r = await api(endpoint(session, "/artifacts/" + kind), session);
       const u = URL.createObjectURL(await r.blob());
@@ -209,7 +220,9 @@ export function ProcessingWorkflow() {
       a.click();
       setTimeout(() => URL.revokeObjectURL(u), 1000);
     } catch (e) {
-      setError((e as Error).message);
+      setDownloadError(
+        `Could not download ${kind.toUpperCase()}. The model preview remains available; try again.`,
+      );
     }
   }
   const step: WorkflowStep = !job
@@ -297,31 +310,36 @@ export function ProcessingWorkflow() {
             />
           )}
           {completed && (
-            <>
-              <h2>Your model</h2>
-              <p>
-                Plan scale: {job.scale_mode}. Vertical dimensions from finished
-                floor: wall {job.vertical_dimensions?.wall_height.toFixed(2)} m,
-                door head {job.vertical_dimensions?.door_head_height.toFixed(2)}{" "}
-                m, window sill{" "}
-                {job.vertical_dimensions?.window_sill_height.toFixed(2)} m,
-                window head{" "}
-                {job.vertical_dimensions?.window_head_height.toFixed(2)} m.
-                {job.vertical_dimensions &&
-                  " Default window structural height " +
-                    (
-                      job.vertical_dimensions.window_head_height -
-                      job.vertical_dimensions.window_sill_height
-                    ).toFixed(2) +
-                    " m."}
-                {Object.keys(job.opening_overrides || {}).length > 0 &&
-                  " Per-opening overrides: " +
-                    Object.keys(job.opening_overrides).length +
-                    "."}
-                {" Plan-level explicit values: " +
-                  (job.vertical_dimensions_explicit?.join(", ") || "none") +
-                  ". Per-opening overrides apply where configured."}
-              </p>
+            <section className="result-screen" aria-labelledby="result-heading">
+              <div className="result-heading">
+                <div>
+                  <p className="result-eyebrow">Geometry complete</p>
+                  <h2 id="result-heading">Your 3D model</h2>
+                  <p>
+                    Review the generated model, change the view, or download the
+                    files for this saved mask revision.
+                  </p>
+                </div>
+                <div className="result-downloads" aria-label="Download model">
+                  <button type="button" onClick={() => download("glb")}>
+                    Download GLB
+                  </button>
+                  <button type="button" onClick={() => download("obj")}>
+                    Download OBJ
+                  </button>
+                </div>
+              </div>
+              {downloadError && (
+                <p className="result-error" role="alert">
+                  {downloadError}
+                </p>
+              )}
+              {meshLoading && (
+                <div className="preview-state" role="status">
+                  <span aria-hidden="true" />
+                  Loading 3D preview…
+                </div>
+              )}
               {mesh && (
                 <Model3DViewer
                   url={mesh}
@@ -330,11 +348,43 @@ export function ProcessingWorkflow() {
                   job={job}
                 />
               )}
-              <div className="controls">
-                <button onClick={() => download("glb")}>Download GLB</button>
-                <button onClick={() => download("obj")}>Download OBJ</button>
+              <div className="result-details">
+                <p>
+                  <strong>Scale:</strong> {job.scale_mode}
+                </p>
+                <p>
+                  <strong>Mask revision:</strong> {job.mask_revision}
+                </p>
+                <p>
+                  <strong>Vertical dimensions:</strong> wall{" "}
+                  {job.vertical_dimensions?.wall_height.toFixed(2)} m · door{" "}
+                  {job.vertical_dimensions?.door_head_height.toFixed(2)} m ·
+                  window sill{" "}
+                  {job.vertical_dimensions?.window_sill_height.toFixed(2)} m ·
+                  window head{" "}
+                  {job.vertical_dimensions?.window_head_height.toFixed(2)} m
+                </p>
+                {Object.keys(job.opening_overrides || {}).length > 0 && (
+                  <p>
+                    <strong>Opening overrides:</strong>{" "}
+                    {Object.keys(job.opening_overrides).length}
+                  </p>
+                )}
+                <p>
+                  <strong>Plan-level values:</strong>{" "}
+                  {job.vertical_dimensions_explicit?.join(", ") || "defaults"}
+                </p>
               </div>
-            </>
+              <div className="result-reset">
+                <button
+                  disabled={busy}
+                  className="secondary"
+                  onClick={reset}
+                >
+                  Start over
+                </button>
+              </div>
+            </section>
           )}
           {job?.state === "failed" && (
             <p role="alert">
@@ -356,7 +406,7 @@ export function ProcessingWorkflow() {
               )}
             </div>
           )}
-          {job && (
+          {job && !completed && (
             <button disabled={busy} className="secondary" onClick={reset}>
               Start over
             </button>
