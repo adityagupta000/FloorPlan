@@ -221,7 +221,12 @@ export function ProcessingWorkflow() {
         : 2;
   return (
     <section id="workflow" className="workspace-section">
-      <div className="workspace-shell">
+      <div
+        className={
+          "workspace-shell" +
+          (job?.state === "review" ? " workspace-shell-review" : "")
+        }
+      >
         <StepIndicator currentStep={step} />
         <div className="work-panel">
           {!job && (
