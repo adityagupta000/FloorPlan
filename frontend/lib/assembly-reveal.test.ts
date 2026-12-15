@@ -8,7 +8,9 @@ import {
   assemblyProgress,
   buildAssemblyTargets,
   createAssemblyParticleMaterial,
+  createAssemblyPoseScratch,
   selectAssemblyProfile,
+  updateAssemblyParticlePose,
 } from "./assembly-reveal";
 
 test("samples nested nonuniformly scaled meshes in world space", () => {
@@ -35,29 +37,26 @@ test("samples nested nonuniformly scaled meshes in world space", () => {
   root.add(nested);
 
   const targets = buildAssemblyTargets(root, 2500, 123456);
-  assert.equal(targets.count, 600);
-  assert.equal(targets.targets.length, 600 * 3);
-  assert.equal(targets.colors.length, 600 * 3);
+  assert.equal(targets.count, 2500);
+  assert.equal(targets.targets.length, 2500 * 3);
   assert.ok(targets.targets.every((value) => Number.isFinite(value)));
   assert.ok(targets.starts.every((value) => Number.isFinite(value)));
   assert.ok(targets.controls.every((value) => Number.isFinite(value)));
+  assert.ok(targets.rollAxes.every((value) => Number.isFinite(value)));
+  assert.ok(targets.rollAngles.every((value) => Number.isFinite(value)));
   assert.ok(targets.groundY < 1);
   assert.ok(targets.cubeSize > 0);
-  for (let i = 0; i < targets.count; i++) {
-    assert.ok(
-      Math.abs(
-        targets.starts[i * 3 + 1] -
-          (targets.groundY + targets.cubeSize * 0.5),
-      ) < 1e-6,
-    );
-  }
-
   let windowSamples = 0;
   for (let i = 0; i < targets.count; i++) {
-    const r = targets.colors[i * 3];
-    const g = targets.colors[i * 3 + 1];
-    const b = targets.colors[i * 3 + 2];
-    if (r < 0.15 && g > 0.5 && b > 0.7) windowSamples++;
+    const offset = i * 3;
+    const startHeight =
+      targets.starts[offset + 1] -
+      (targets.groundY + targets.cubeSize * targets.sizes[i] * 0.5);
+    assert.ok(
+      startHeight >= targets.cubeSize * 0.5 &&
+        startHeight <= targets.cubeSize * 4,
+    );
+    if (targets.roles[i] === ASSEMBLY_ROLE.window) windowSamples++;
   }
   assert.ok(windowSamples >= 10);
 });
@@ -108,7 +107,7 @@ test("uses a floor-first role-aware timeline and caps fragments", () => {
   );
   assert.ok(targets.delays.every((delay) => delay >= 0));
   assert.ok(targets.durations.every((duration) => duration > 0));
-  assert.equal(targets.count, 600);
+  assert.equal(targets.count, 2500);
   for (let i = 0; i < targets.count; i++) {
     const role = targets.roles[i];
     const startX = targets.starts[i * 3];
@@ -146,12 +145,12 @@ test("selects conservative normal and lightweight profiles", () => {
   });
 
   assert.deepEqual(normal, {
-    fragmentCount: 600,
+    fragmentCount: 2500,
     pixelRatio: 1,
     lightweight: false,
   });
   assert.deepEqual(lightweight, {
-    fragmentCount: 400,
+    fragmentCount: 1000,
     pixelRatio: 1,
     lightweight: true,
   });
@@ -161,6 +160,90 @@ test("uses elapsed-time smoothing independent of frame rate", () => {
   assert.equal(assemblyProgress(0, 1, 2), 0);
   assert.equal(assemblyProgress(2, 1, 2), 0.5);
   assert.equal(assemblyProgress(4, 1, 2), 1);
+});
+
+test("keeps the rolling-to-climb trajectory continuous at 240 Hz", (context) => {
+  const root = new THREE.Group();
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(4, 0.1, 3));
+  floor.name = "floor";
+  const wall = new THREE.Mesh(new THREE.BoxGeometry(4, 2.4, 0.12));
+  wall.name = "wall";
+  wall.position.y = 1.25;
+  root.add(floor, wall);
+
+  const targets = buildAssemblyTargets(root, 2500, 24680);
+  const indices = Array.from({ length: targets.count }, (_, index) => index)
+    .filter((index) => targets.roles[index] === ASSEMBLY_ROLE.wall)
+    .filter((_, index) => index % 20 === 0);
+  const scratch = createAssemblyPoseScratch();
+  const previous = indices.map(() => ({
+    position: new THREE.Vector3(),
+    quaternion: new THREE.Quaternion(),
+    initialized: false,
+  }));
+  let maximumPositionStep = 0;
+  let maximumRotationStep = 0;
+  let maximumPositionContext = "";
+
+  for (let frame = 0; frame <= 6.9 * 240; frame++) {
+    const elapsed = frame / 240;
+    for (let selected = 0; selected < indices.length; selected++) {
+      const index = indices[selected];
+      updateAssemblyParticlePose(
+        targets,
+        index,
+        elapsed,
+        1,
+        true,
+        scratch,
+      );
+      const previousPose = previous[selected];
+      if (previousPose.initialized) {
+        const positionStep =
+          previousPose.position.distanceTo(scratch.position) / targets.cubeSize;
+        if (positionStep > maximumPositionStep) {
+          maximumPositionStep = positionStep;
+          maximumPositionContext = `frame=${frame}, particle=${index}, progress=${assemblyProgress(
+            elapsed,
+            targets.delays[index],
+            targets.durations[index],
+          )}`;
+        }
+        maximumRotationStep = Math.max(
+          maximumRotationStep,
+          previousPose.quaternion.angleTo(scratch.quaternion),
+        );
+      } else {
+        previousPose.initialized = true;
+      }
+      previousPose.position.copy(scratch.position);
+      previousPose.quaternion.copy(scratch.quaternion);
+    }
+  }
+
+  assert.ok(
+    maximumPositionStep < 0.1,
+    `position step was ${maximumPositionStep}; ${maximumPositionContext}`,
+  );
+  assert.ok(maximumRotationStep < 0.04, `rotation step was ${maximumRotationStep}`);
+  context.diagnostic(
+    `max per-frame displacement=${maximumPositionStep.toFixed(3)} cube edges; ` +
+      `max angular step=${maximumRotationStep.toFixed(4)} rad`,
+  );
+
+  for (const index of indices) {
+    updateAssemblyParticlePose(targets, index, 6.9, 1, true, scratch);
+    assert.ok(
+      scratch.position.distanceTo(
+        new THREE.Vector3(
+          targets.targets[index * 3],
+          targets.targets[index * 3 + 1],
+          targets.targets[index * 3 + 2],
+        ),
+      ) < 1e-6,
+    );
+    assert.ok(scratch.quaternion.angleTo(new THREE.Quaternion()) < 1e-6);
+  }
 });
 
 test("uses the canonical semantic palette for fragment roles", () => {
