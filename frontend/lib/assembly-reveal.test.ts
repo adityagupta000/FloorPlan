@@ -7,6 +7,7 @@ import {
   assemblyRoleFromValue,
   assemblyProgress,
   buildAssemblyTargets,
+  createAssemblyParticleMaterial,
   selectAssemblyProfile,
 } from "./assembly-reveal";
 
@@ -168,4 +169,24 @@ test("uses the canonical semantic palette for fragment roles", () => {
   assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.window).getHexString(), "38bdf8");
   assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.floor).getHexString(), "e5d3b3");
   assert.throws(() => assemblyRoleFromValue(99), RangeError);
+});
+
+test("uses instance colors without requiring missing vertex colors", () => {
+  const material = createAssemblyParticleMaterial();
+  const mesh = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    material,
+    1,
+  );
+  mesh.setColorAt(0, assemblyFragmentColor(ASSEMBLY_ROLE.door));
+
+  assert.equal(material.vertexColors, false);
+  assert.ok(
+    Math.abs(
+      (mesh.instanceColor?.getX(0) ?? 0) -
+        assemblyFragmentColor(ASSEMBLY_ROLE.door).r,
+    ) < 1e-6,
+  );
+  material.dispose();
+  mesh.geometry.dispose();
 });
