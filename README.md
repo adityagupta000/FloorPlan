@@ -219,12 +219,13 @@ the existing Caddy image was reused. No production deployment or public
 ingress was exercised.
 
 The real sample completed through the staging API, and its GLB/OBJ downloads
-matched the stored artifact sizes and SHA-256 values. The staging browser UI
-did not hydrate: the current Caddy CSP blocks Next.js inline scripts, leaving
-upload disabled. This remains a release blocker; the Caddy configuration was
-outside the Phase 5 change scope. The synthetic browser smoke passed
-separately, using a Windows-only test adapter for unsupported directory
-`fsync`; it is not storage-durability evidence.
+matched the stored artifact sizes and SHA-256 values. The frontend now
+generates a per-request nonce-based CSP in `frontend/proxy.ts`; Caddy no longer
+sends a CSP. Header nonce matching and browser hydration passed with no CSP
+violations or React error #412, and selecting the real sample enabled upload.
+The synthetic browser smoke passed separately, using a Windows-only test
+adapter for unsupported directory `fsync`; it is not storage-durability
+evidence.
 
 See [docs/release.md](docs/release.md) for image identities, stage timings,
 test results, recovery evidence and unverified release gates. The disposition
