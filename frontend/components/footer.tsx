@@ -1,4 +1,4 @@
-import { Box } from "lucide-react"
+import Image from "next/image"
 import Link from "next/link"
 
 export function Footer() {
@@ -7,12 +7,12 @@ export function Footer() {
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-col md:flex-row items-center justify-between gap-6">
           {/* Logo */}
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary">
-              <Box className="h-4 w-4 text-primary-foreground" />
-            </div>
-            <span className="text-lg font-semibold">FloorPlan3D</span>
-          </div>
+          <Image
+            src="/floorplan3d-logo.svg"
+            alt="FloorPlan3D"
+            width={133}
+            height={36}
+          />
 
           {/* Pipeline Info */}
           <div className="text-center">

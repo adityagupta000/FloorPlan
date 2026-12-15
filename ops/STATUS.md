@@ -94,14 +94,16 @@ percentiles. Worker recreation reached readiness in 33.65 s; no OOM was
 reported. Sampled idle worker memory was about 810 MiB; peak memory was not
 measured.
 
-The HTTPS staging UI is blocked by its current CSP: `script-src 'self'`
-prevents the inline Next.js scripts from running, producing React error #412
-and leaving upload disabled. A successful synthetic browser smoke is recorded
-separately; on Windows it required a test-only adapter for directory
-`fsync`, so it does not verify Linux storage durability. The CSP fix is outside
-the permitted Phase 5 file scope. The real trained-model UI workflow, public
-ingress, proxy-chain security, rate limits, certificate renewal, host
-scheduling/alerts and production behavior remain unverified.
+The frontend now generates a per-request nonce-based CSP in
+`frontend/proxy.ts`; Caddy no longer sends a CSP. The response is marked
+`Cache-Control: no-store` so a nonce cannot be reused from cached HTML.
+Header nonce matching and browser hydration passed with no CSP violations or
+React error #412; selecting the real sample enabled upload. A successful
+synthetic browser smoke is recorded separately; on Windows it required a
+test-only adapter for directory `fsync`, so it does not verify Linux storage
+durability. The real trained-model UI workflow, public ingress, proxy-chain
+security, rate limits, certificate renewal, host scheduling/alerts and
+production behavior remain unverified.
 
 The Linux Python suite passed (56 tests and 22 subtests), as did
 `tests/model_smoke.py`, frontend `npm ci`, assembly tests, typecheck and

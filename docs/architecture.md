@@ -1,70 +1,157 @@
-# Target architecture and stable contracts
+# System architecture
 
-Design assumption for the proposal: anonymous, single-host, temporary conversion with user-triggered segmentation and geometry. The owner confirms retention, compatibility, correction and service targets in [Decisions](decisions.md). If the current branch already implements durable jobs, assess it against these invariants before introducing a second store.
+- [Architecture overview](#architecture-overview) · [Request and processing flow](#request-and-processing-flow) · [Runtime components](#runtime-components)
+- [Job state flow](#job-state-flow) · [Repository structure](#repository-structure) · [Deployment boundaries](#deployment-boundaries) · [Related documentation](#related-documentation)
 
-## Deployment boundary
+> Runtime structure, component responsibilities and the boundaries between the web application, API, worker and private job storage.
 
-Next.js keeps the four visible steps. Same-origin /api/v1 is routed to Flask on a production WSGI server. The API validates upload and authorization, commits state and streams authorized artifacts. One separately supervised Python process polls a local SQLite jobs table, opens fixed job-owned inputs, runs inference or geometry, and publishes output. Initialize PyTorch only inside that worker. A private local persistent filesystem holds database, normalized source and immutable artifacts. The browser sees job IDs, safe metadata and artifact kinds. Only a job-scoped bearer capability grants access. Training and evaluation are offline tools sharing the versioned inference and label contracts.
+## Architecture overview
 
-| Choice                                                | Requirement and simpler alternative considered                                                                                                                                     | Operational cost and boundary                                                                                                                                                                                               |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Flask and existing Next.js/Three.js stack             | Current handlers and UI already orchestrate the four actions. Typed payloads and validation fit Flask and TypeScript.                                                              | One API contract to maintain. No FastAPI migration, separate inference HTTP service or additional abstraction layer.                                                                                                        |
-| SQLite via Python sqlite3 on the same host            | Restartable state, atomic claims, duplicate submits and per-job authorization need persistence. An in-memory dict loses state; files alone need custom locking and reconciliation. | One local database, short transactions, schema upgrades, disk/lock monitoring and restore drill. No ORM or remote database service. Reassess if more than one host is required or measured write contention breaks budgets. |
-| One supervised worker                                 | Model reuse, bounded RAM and killing a hung operation independently of HTTP require a process boundary. A request thread or in-process background task shares API lifetime.        | Supervise one process and enforce a hard stage deadline externally. Host supervisor or chosen platform preferred. Multiple workers require explicit memory and claim-safety evidence.                                       |
-| Local volume and fixed artifact names/kinds           | Single host writes and reads private artifacts. Temp container files disappear on recreation.                                                                                      | Disk budget, private permissions, reference integrity, cleanup and backup policy. No generic object-store API until a second storage backend is needed.                                                                     |
-| GLB using existing Trimesh and Three.js loader family | Self-contained browser artifact with scene/materials. Current viewer supports OBJ only.                                                                                            | Verify triangulation backend and actual loader versions with offline smoke tests. A triangulator dependency is justified only if the locked runtime lacks a working one.                                                    |
-| Production WSGI and TLS ingress                       | Replace Flask dev server. Use host-provided components when available.                                                                                                             | One supported server target, routing, timeouts, log redaction and certificates. Containers/Compose are a packaging choice if the host lacks a repeatable native process/volume definition.                                  |
+FloorPlan3D is a single-host application composed of a Next.js frontend, a Flask API, one CPU inference/geometry worker, and a local SQLite-and-filesystem job store. Docker Compose builds and runs these processes. Caddy is included for loopback-only HTTPS staging.
 
-## HTTP contract to implement together
+The API and worker share the same private data directory. The database stores job metadata and artifact references; job-specific files are stored in directories under the same root. The trained checkpoint is mounted read-only into the worker container and is not copied into the API or frontend containers.
 
-Prefix all paths below with /api/v1. Multipart creation has exactly one image field. The original filename is display-only in browser memory. Successful creation returns the secret once. Require Authorization: Bearer on every other job route before loading artifacts or exposing metadata. Generate independent UUIDv4 job IDs and at least 32 random bytes of token entropy. Store a digest of the high-entropy token and compare in constant time. Serve private responses with Cache-Control: no-store, never use a secret in an href or query. No public static serving of the volume.
-
-| Method and path                    | Input                                                                       | Success and replay                                                                                                                                                                                                                                                               |
-| ---------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| POST /jobs                         | PNG/JPEG multipart image                                                    | 201 with job_id, access_token, state=uploaded, width_px, height_px, expires_at. Independent create requests represent distinct jobs. Never automatically retry on ambiguous network failure.                                                                                     |
-| GET /jobs/{id}                     | bearer                                                                      | 200 with job_id, state, revision (job state version), mask_revision (null until ready), width_px, height_px, expires_at, available_artifacts, warnings, error_code or null. Suitability and scale_mode are included when known.                                                  |
-| GET /jobs/{id}/openings            | bearer, review state                                                        | 200 with the current mask_revision and hosted opening IDs, classes and fitted widths in source pixels. IDs are revision-scoped.                                                                                              |
-| POST /jobs/{id}/segment            | empty JSON object                                                           | 202 when queued/running. Identical replay after publication returns 200 with status; reuses results. Failed/expired jobs cannot restart implicitly.                                                                                                                              |
-| GET /jobs/{id}/artifacts/{kind}    | allowlisted kind: source, preview, glb; obj during transition/if retained   | 200 with fixed content type (image/png, model/gltf-binary or text/plain for OBJ). Private fetch as Blob. Source is sanitized, oriented RGB. Preview is a color image derived from the exact committed mask. Raw labels are internal except for the conditional editing contract. |
-| POST /jobs/{id}/geometry           | JSON with mask_revision, explicit review confirmation, optional calibration, vertical dimensions and opening overrides | 202 for queued/running; 200 for identical completed request. Store canonical request digest. Conflicting parameters for a queued/running/completed generation or stale revision return 409. New upload begins a new workflow. |
-| GET /health/live and /health/ready | no bearer; coarse output                                                    | 200 alive. Ready returns 200 only with matching schema, writable private storage, accepting API and fresh healthy worker with verified checkpoint; otherwise 503. No per-request model loading.                                                                                  |
-
-Example geometry body (the coordinates refer to the orientation-normalized source):
-
-```json
-{
-  "mask_revision": 1,
-  "review_confirmed": true,
-  "calibration": { "a": [20, 40], "b": [220, 40], "distance": 4, "unit": "m" },
-  "vertical_unit": "cm",
-  "dimensions": { "wall_height": 300, "window_sill_height": 90 },
-  "opening_overrides": [
-    { "opening_id": "r1-window-<revision-bound-id>", "dimensions": { "window_head_height": 210 } }
-  ]
-}
+```mermaid
+flowchart TD
+    Browser["Browser · Next.js UI"] -->|"Same-origin /api/v1 requests"| Caddy["Caddy · loopback HTTPS staging"]
+    Caddy --> Web["Next.js web · port 3000"]
+    Web -->|"rewrite /api/v1/*"| API["Flask API · Waitress"]
+    API --> DB["SQLite · jobs.sqlite"]
+    API --> Files["Private job directories and artifacts"]
+    API -->|"queued job records"| DB
+    Worker["Worker supervisor + child"] --> DB
+    Worker --> Files
+    Worker --> Model["ResNet50 U-Net attention checkpoint"]
+    Worker -->|"segment or geometry artifacts"| Files
+    Worker -->|"commit artifact references and state"| DB
 ```
 
-Null calibration explicitly selects estimated scale. Normalize approved units to metres on the server. Store the actual factor and distinguish measured planar scale from assumed vertical dimensions. Status on completion exposes scale_mode and approved output kinds. Preview/scale must always address the same mask_revision. The immutable review screen may use the private source and preview Blobs together.
+Caddy is an optional ingress layer in the local Compose setup. The Flask API and worker are not published as host ports in the supplied Compose file. The `web` container is also not assigned a host port; Caddy is the published entry point for the full stack.
 
-Vertical values are measured from finished floor level and normalized to metres before persistence. Supported input units are m, cm, mm and ft. Omitted values retain the legacy defaults: wall 2.50 m, door head 2.05 m, window sill 0.85 m and window head 2.05 m. Heads must fit below the wall top; window sill must be below its head with at least 70 mm for the two existing 35 mm rails. A later mask revision changes every hosted-opening ID. Clients clear per-opening overrides after a saved edit and require review/reselection; the API rejects stale IDs even if a caller submits the current revision.
+## Request and processing flow
 
-Errors have the shape `{"error":{"code":"invalid_image","message":"The image could not be decoded."},"request_id":"…"}`. Use 400 for malformed fields/JSON, 415 for unsupported or mismatched format, 413 for byte/pixel limits, 422 for decodable but unusable inputs/invalid calibration, 404 for unknown ID, missing/wrong capability or unknown artifact kind, 409 for known-but-unready artifact or illegal state, 410 for an authorized expired record while retained, 429 for client/admission quota, 503 for unavailable dependencies/service capacity, 500 for unexpected faults. Return Retry-After for temporary throttling. A worker failure after acceptance is a failed status with a safe code; polling still returns 200 for the authorized job. Terminal diagnostics stay internal.
+1. The user selects one PNG or JPEG in the browser and uploads it to `POST /api/v1/jobs`.
+2. The API validates the upload, creates a job ID and one-time bearer capability, stores the sanitized source image, and writes the initial job record.
+3. The user explicitly starts segmentation. The API changes the job to `segment_queued` and returns its current status.
+4. The worker claims queued jobs from SQLite, loads the source image and runs the predictor. It stores a grayscale label mask and a color preview, then commits the `review` state.
+5. The browser retrieves the saved mask and source image. The user can inspect the labels, paint corrections, set an optional scale, review fitted boundaries and opening information, and set plan-level or per-opening vertical dimensions.
+6. Saving a correction creates a new mask revision. Confirming review queues the geometry stage with that exact mask revision and the selected measurements.
+7. The worker converts the reviewed mask into geometry, exports GLB and OBJ, verifies the exports, and commits the `completed` state.
+8. The browser loads the GLB for interactive inspection and downloads either GLB or OBJ through authenticated artifact routes.
 
-## State and file invariants
+The browser polls the job endpoint while a job is queued or running. Polling begins at 650 ms and backs off up to 8 seconds after request failures. The capability is held in browser application state; it is not stored as a recoverable login or account session.
 
-| From                 | Trigger                                                   | Committed next state                                                                        |
-| -------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| uploaded             | authorized segment command                                | segment_queued                                                                              |
-| segment_queued       | exclusive worker claim                                    | segment_running                                                                             |
-| segment_running      | complete validated mask + preview published               | review                                                                                      |
-| review               | authorized confirmed geometry with matching mask revision | geometry_queued                                                                             |
-| geometry_queued      | exclusive worker claim                                    | geometry_running                                                                            |
-| geometry_running     | validated artifact set published                          | completed                                                                                   |
-| either running state | failed compute, hard timeout or interrupted attempt       | failed                                                                                      |
-| any state            | retention deadline reached                                | access immediately expires; stop/finish fenced work before deleting, then expired tombstone |
 
-Poll status for progress by stage. The immutable mask is an L-mode lossless PNG of integer IDs 0 background, 1 wall, 2 door, 3 window, 4 floor. Rendering colors live in a separate preview. Use original oriented image dimensions for the canonical mask and calibration. Preserve a 512×512 model-space output in baseline tests when using legacy resize. Converting that mask back to source dimensions restores the coordinate frame, with no claim of recovering lost detail. Store the transform version with its output. GLB coordinates are metres, Y up. Geometry input contracts and axis tests are in Phase 5.
+### Request sequence
 
-During the Phase 2 internal slice the exported format is OBJ and calibration is null. Phase 5 enables GLB and non-null calibration together, and advertises only implemented artifact kinds. An expired job takes precedence over stage replay; a failed job yields a state conflict for new commands. The capability is sent only on private requests, over TLS in deployed environments.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Browser UI
+    participant W as Next.js web
+    participant A as Flask API
+    participant S as SQLite + job files
+    participant R as Worker
+    participant M as Predictor / geometry
 
-Store original client bytes only transiently during validation. Use private generated locations under a configured absolute root, fixed kinds and attempt-specific names, including during writes. Keep input immutable. Serve only artifacts referenced by the winning committed attempt. A file existing on disk does not grant access. SQLite commits and filesystem renames are separate durability boundaries. Failure recovery, fencing and tombstones are specified in Phase 2.
+    U->>W: POST /api/v1/jobs (one image)
+    W->>A: Rewrite to private API
+    A->>S: Validate admission, save source, insert job
+    A-->>U: Job status + one-time access token
+    U->>W: POST /jobs/{id}/segment (Bearer)
+    W->>A: Rewrite request
+    A->>S: Change uploaded to segment_queued
+    A-->>U: 202 + job status
+    loop While queued or running
+        U->>W: GET /jobs/{id}
+        W->>A: Rewrite request with Bearer
+        A->>S: Read authorized job state
+        A-->>U: Current status
+    end
+    R->>S: Claim queued attempt
+    R->>M: Predict five-class mask
+    M-->>R: Source-sized label mask
+    R->>S: Save labels and preview; commit review
+    U->>W: Save mask / confirm geometry
+    W->>A: Authorized write request
+    A->>S: Save new revision / queue geometry
+    R->>M: Build scene and export GLB + OBJ
+    R->>S: Store artifacts and commit completed
+    U->>W: GET protected artifact
+    W->>A: Rewrite with Bearer
+    A->>S: Resolve registered artifact
+    A-->>U: GLB or OBJ bytes
+```
+
+## Runtime components
+
+| Component | Implementation | Responsibility |
+| --- | --- | --- |
+| Web interface | Next.js App Router, React and TypeScript | Upload, progress polling, mask review, calibration, dimensions, 3D preview and downloads |
+| API | Flask 3.1.2 served by Waitress | Upload validation, capability authorization, job state changes, mask revisions, openings and artifact delivery |
+| Persistent state | SQLite in `FP_ROOT/jobs.sqlite` | Jobs, artifact metadata, admission counters and worker heartbeat/model identity |
+| Artifact storage | Private filesystem directories under `FP_ROOT` | Source PNG, label mask, preview, GLB and OBJ files |
+| Worker | `python -m backend.worker` | Model loading, segmentation, geometry generation and artifact publication |
+| Worker supervisor | Same `backend.worker` module, parent process | Restarts child worker after detected timeout/stall and marks interrupted attempts failed |
+| Model | PyTorch ResNet50 U-Net with attention gates | Predicts five semantic classes from a floor-plan image |
+| Geometry | Shapely and Trimesh, with `mapbox-earcut` | Vectorizes labels, builds extruded meshes and exports GLB/OBJ |
+| Local ingress | Caddy 2.10.2 | Loopback HTTP-to-HTTPS redirect, internal localhost certificate and response security headers |
+
+There is no Redis queue, PostgreSQL database, cloud object-storage service, hosted inference endpoint or separate scheduler in this source snapshot. Queued work is represented in SQLite and consumed by the worker.
+
+## Job state flow
+
+```mermaid
+stateDiagram-v2
+    [*] --> uploaded: image accepted
+    uploaded --> segment_queued: POST /segment
+    segment_queued --> segment_running: worker claims
+    segment_running --> review: labels and preview committed
+    review --> review: mask revision saved
+    review --> geometry_queued: confirmed geometry request
+    geometry_queued --> geometry_running: worker claims
+    geometry_running --> completed: GLB and OBJ committed
+    uploaded --> failed: processing/admission error
+    segment_running --> failed: processing error or interrupted attempt
+    geometry_running --> failed: processing error or interrupted attempt
+    uploaded --> [*]: expiry and cleanup
+    review --> [*]: expiry and cleanup
+    completed --> [*]: expiry and cleanup
+```
+
+The database schema permits the `expired` state, but normal expiry enforcement is timestamp-based: access checks return HTTP 410 when `expires_at` has passed. The cleanup command removes eligible expired jobs and their directories; it does not need to transition each row through `expired` first.
+
+A worker attempt has a unique attempt ID and deadline. Publication updates are conditional on the same attempt still being current, the state still matching, and the job not being expired. A stale attempt cannot commit its output as the current job result.
+
+## Repository structure
+
+| Path | Contents |
+| --- | --- |
+| `backend/` | Flask application, settings, image validation, model, inference, jobs, worker, geometry and maintenance |
+| `backend/migrations/` | Initial SQLite schema migration |
+| `frontend/app/` | Next.js root layout and home page |
+| `frontend/components/` | Landing page, workflow/review UI, Three.js model viewer and controls |
+| `frontend/lib/` | API client/types, grayscale PNG encoding and assembly-reveal implementation/tests |
+| `ops/` | Caddy configuration, backup and cleanup scripts, model qualification command and status handoff |
+| `tests/` | Python API/pipeline, boundary, dataset, maintenance, watchdog, model and browser smoke tests |
+| `training/` | Dataset conversion, metrics, validation comparison, confusion/evaluation and training script |
+| `compose.yaml` | API, worker, web and Caddy services plus named volumes |
+
+## Deployment boundaries
+
+- The supported supervisor target stated in `ops/STATUS.md` is single-host Linux. The worker supervisor uses Linux `fcntl` locking and process controls.
+- Do not share one SQLite data directory between hosts. The job database and files are local shared storage for the API and worker processes on one host.
+- The standard Compose worker is CPU-based. Its Dockerfile installs CPU Torch wheels, and the configured model identity ends in `cpu`.
+- Only the worker receives the read-only model checkpoint mount. API and web containers do not receive it.
+- The frontend sends API traffic through the Next.js `/api/v1/*` rewrite. The rewrite destination is controlled by `API_INTERNAL_URL` at build time.
+- The job capability is anonymous and browser-memory scoped. Losing the tab or its in-memory state loses the user's access capability.
+
+The source snapshot does not include a multi-host queue, distributed lock, account system, durable browser session recovery or public production ingress configuration.
+
+## Related documentation
+
+- [API reference](API_REFERENCE.md)
+- [Jobs and storage](JOBS_AND_STORAGE.md)
+- [Model and inference](MODEL_AND_INFERENCE.md)
+- [Operations](OPERATIONS.md)
+- [Testing and current status](TESTING_AND_STATUS.md)
