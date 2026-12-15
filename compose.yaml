@@ -6,6 +6,18 @@ services:
     environment:
       FP_TTL: ${FP_TTL:-86400}
       FP_DEADLINE: ${FP_DEADLINE:-300}
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    depends_on: [web]
+    ports:
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+      - "127.0.0.1:443:443/udp"
+    volumes:
+      - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
   worker:
     build: {context: ., dockerfile: backend/Dockerfile, target: worker}
     restart: unless-stopped
@@ -38,6 +50,7 @@ services:
     build: {context: ., dockerfile: frontend/Dockerfile}
     restart: unless-stopped
     depends_on: [api]
-    ports: ["127.0.0.1:3000:3000"]
 volumes:
   jobs:
+  caddy_data:
+  caddy_config:
