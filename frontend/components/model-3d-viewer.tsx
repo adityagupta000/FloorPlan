@@ -12,6 +12,7 @@ import {
   AssemblyTargets,
   assemblyProgress,
   buildAssemblyTargets,
+  createAssemblyParticleMaterial,
   selectAssemblyProfile,
 } from "@/lib/assembly-reveal";
 
@@ -451,13 +452,7 @@ export function Model3DViewer({
           const radius = Math.max(size.length(), 0.001);
           const cubeSize = THREE.MathUtils.clamp(radius * 0.012, 0.018, 0.09);
           const geometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
-          const material = new THREE.MeshBasicMaterial({
-            color: 0xffffff,
-            vertexColors: true,
-            transparent: true,
-            opacity: 1,
-            toneMapped: false,
-          });
+          const material = createAssemblyParticleMaterial();
           const particles = new THREE.InstancedMesh(
             geometry,
             material,
