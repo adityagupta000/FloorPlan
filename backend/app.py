@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import socket
 import sqlite3
 import threading
 import uuid
@@ -44,6 +45,20 @@ def create_app(config=None):
     @app.before_request
     def begin():
         g.request_id = uuid.uuid4().hex
+
+    def trusted_client_identity():
+        peer = request.remote_addr or "local"
+        if peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            return peer
+        try:
+            next_peer = socket.gethostbyname("web")
+        except OSError:
+            next_peer = None
+        if peer == next_peer:
+            derived = request.headers.get("X-FP-Client-ID", "").strip()
+            if derived:
+                return derived
+        return peer
 
     @app.after_request
     def finish(response):
@@ -171,7 +186,7 @@ def create_app(config=None):
             raise Problem("capacity", 503)
         try:
             with store.connection(True) as conn:
-                store.admit(conn, digest(request.remote_addr or "local"))
+                store.admit(conn, digest(trusted_client_identity()))
             if (
                 set(request.files) != {"image"}
                 or len(request.files.getlist("image")) != 1
