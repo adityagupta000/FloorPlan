@@ -241,6 +241,7 @@ export function ProcessingWorkflow() {
                   ref={fileInput}
                   className="sr-only"
                   id="floor-plan-file"
+                  aria-label="Floor plan image"
                   aria-describedby="file-guidance file-name"
                   type="file"
                   accept="image/png,image/jpeg"
