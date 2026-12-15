@@ -299,6 +299,21 @@ export function Review({
     ? (cal!.distance * distanceFactors[cal!.unit]) /
       Math.hypot(cal!.b[0] - cal!.a[0], cal!.b[1] - cal!.a[1])
     : job.scale_m_per_px;
+  const invalidDimension = Object.entries(dimensions).find(
+    ([, value]) =>
+      value.trim() !== "" &&
+      (!Number.isFinite(Number(value)) || Number(value) <= 0),
+  );
+  const validationError =
+    points.length === 1
+      ? "Place the second calibration point."
+      : cal && !(cal.distance > 0)
+        ? "Enter a known distance greater than zero."
+        : invalidDimension
+          ? "Enter a positive value for " +
+            invalidDimension[0].replaceAll("_", " ") +
+            "."
+          : "";
   const selected = openings.find((opening) => opening.opening_id === selectedOpening);
   const selectedOverride = selected ? overrides[selected.opening_id] || {} : {};
   const savedSelectedOverride = selected
@@ -332,6 +347,7 @@ export function Review({
     : 0;
   const selectedWidth = selected ? selected.width_px * planScale : 0;
   function submit() {
+    if (validationError) return;
     const verticalDimensions: Record<string, number> = {};
     for (const [key, value] of Object.entries(dimensions))
       if (value.trim()) verticalDimensions[key] = Number(value);
@@ -358,509 +374,601 @@ export function Review({
   return (
     <fieldset disabled={busy || saving}>
       <legend>Review segmentation</legend>
-      <p>
-        Inspect the predicted labels before generating geometry. Vertical
-        measurements are from finished floor level.
+      <p className="review-introduction">
+        Inspect the plan, correct labels, calibrate its scale, then generate
+        geometry.
       </p>
-      <div className="controls">
-        <label>
-          Tool{" "}
-          <select
-            value={mode}
-            onChange={(e) => {
-              setMode(e.target.value);
-              if (e.target.value !== "inspect") setOutlineView("labels");
-            }}
-          >
-            <option value="inspect">Inspect</option>
-            <option value="brush">Correct labels</option>
-            <option value="scale">Set scale</option>
-          </select>
-        </label>
-        <fieldset className="outline-switch" aria-label="Review overlay">
-          <legend>Review overlay</legend>
-          <label>
-            <input
-              type="radio"
-              name="review-overlay"
-              value="labels"
-              checked={outlineView === "labels"}
-              onChange={() => setOutlineView("labels")}
-            />{" "}
-            Saved labels
-          </label>
-          <label>
-            <input
-              type="radio"
-              name="review-overlay"
-              value="outline"
-              checked={outlineView === "outline"}
-              onChange={() => setOutlineView("outline")}
-            />{" "}
-            Fitted outline
-          </label>
-        </fieldset>
-        <label>
-          <input
-            type="checkbox"
-            checked={overlay}
-            onChange={(e) => setOverlay(e.target.checked)}
-          />{" "}
-          Overlay labels
-        </label>
-      </div>
-      {mode === "brush" && (
-        <label>
-          Brush class{" "}
-          <select value={cls} onChange={(e) => setCls(Number(e.target.value))}>
-            {classes.map((c, i) => (
-              <option key={c} value={i}>
-                {c}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      <div className="plan-view" style={{ aspectRatio: w + "/" + h }}>
-        {source && <img src={source} alt="Oriented floor plan" />}
-        <canvas
-          ref={canvas}
-          width={w}
-          height={h}
-          aria-label="Segmentation and calibration canvas"
-          style={{
-            opacity: outlineView === "outline" ? 1 : overlay ? 0.68 : 0,
-            touchAction: mode === "inspect" ? "auto" : "none",
-          }}
-          onPointerDown={(e) => {
-            if (!ready || saving || busy) return;
-            const p = point(e);
-            if (mode === "scale")
-              setPoints((old) => (old.length === 1 ? [old[0], p] : [p]));
-            if (mode === "brush") {
-              e.currentTarget.setPointerCapture(e.pointerId);
-              undo.current = labels.current!.slice();
-              draw(p);
-            }
-          }}
-          onPointerMove={(e) => {
-            if (
-              !busy &&
-              !saving &&
-              mode === "brush" &&
-              e.buttons === 1 &&
-              e.currentTarget.hasPointerCapture(e.pointerId)
-            )
-              draw(point(e));
-          }}
-        />
-        {points.map(([x, y], i) => (
-          <span
-            key={i}
-            className="marker"
-            style={{
-              left: (100 * (x + 0.5)) / w + "%",
-              top: (100 * (y + 0.5)) / h + "%",
-            }}
-          >
-            {i + 1}
-          </span>
-        ))}
-        {locatedDetached && (() => {
-          const detached = detachedOpenings.find(
-            (opening) => opening.opening_id === locatedDetached,
-          );
-          if (!detached) return null;
-          return (
-            <span
-              className="marker detached-marker"
+      <div className="review-layout">
+        <div className="review-canvas-column">
+          <div className="review-section-heading">
+            <h2>Plan</h2>
+            <p>
+              {mode === "brush"
+                ? `Brush: ${classes[cls]}`
+                : mode === "scale"
+                  ? "Place two points on a known distance."
+                  : "Inspect the saved labels and fitted outline."}
+            </p>
+          </div>
+          <div className="plan-view" style={{ aspectRatio: w + "/" + h }}>
+            {source && <img src={source} alt="Oriented floor plan" />}
+            <canvas
+              ref={canvas}
+              width={w}
+              height={h}
+              aria-label="Segmentation and calibration canvas"
               style={{
-                left: (100 * (detached.center[0] + 0.5)) / w + "%",
-                top: (100 * (detached.center[1] + 0.5)) / h + "%",
+                opacity: outlineView === "outline" ? 1 : overlay ? 0.68 : 0,
+                touchAction: "pan-y",
               }}
+              onPointerDown={(e) => {
+                if (!ready || saving || busy) return;
+                const p = point(e);
+                if (mode === "scale")
+                  setPoints((old) => (old.length === 1 ? [old[0], p] : [p]));
+                if (mode === "brush") {
+                  if (e.pointerType !== "touch")
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  undo.current = labels.current!.slice();
+                  draw(p);
+                }
+              }}
+              onPointerMove={(e) => {
+                if (
+                  !busy &&
+                  !saving &&
+                  mode === "brush" &&
+                  e.buttons === 1 &&
+                  e.currentTarget.hasPointerCapture(e.pointerId)
+                )
+                  draw(point(e));
+              }}
+            />
+            {points.map(([x, y], i) => (
+              <span
+                key={i}
+                className="marker"
+                style={{
+                  left: (100 * (x + 0.5)) / w + "%",
+                  top: (100 * (y + 0.5)) / h + "%",
+                }}
+              >
+                {i + 1}
+              </span>
+            ))}
+            {locatedDetached &&
+              (() => {
+                const detached = detachedOpenings.find(
+                  (opening) => opening.opening_id === locatedDetached,
+                );
+                if (!detached) return null;
+                return (
+                  <span
+                    className="marker detached-marker"
+                    style={{
+                      left: (100 * (detached.center[0] + 0.5)) / w + "%",
+                      top: (100 * (detached.center[1] + 0.5)) / h + "%",
+                    }}
+                  >
+                    !
+                  </span>
+                );
+              })()}
+          </div>
+          <div className="class-key" aria-label="Label classes">
+            {classes.map((c, i) => (
+              <span key={c}>
+                <i style={{ background: "rgb(" + palette[i].join(",") + ")" }} />
+                {c}
+              </span>
+            ))}
+          </div>
+          {dirty && outlineRevision !== null && (
+            <p className="review-status" role="status">
+              Unsaved brush edits are not included. The fitted outline represents
+              saved mask revision {outlineRevision}.
+            </p>
+          )}
+          {!dirty && outlineView === "outline" && outlineRevision !== null && (
+            <p className="review-status">
+              Fitted outline from saved mask revision {outlineRevision}. It
+              reflects accepted local boundary fits and retains fallback edges.
+            </p>
+          )}
+        </div>
+        <div className="review-controls">
+          <section className="review-group" aria-labelledby="inspect-heading">
+            <div className="review-group-heading">
+              <span>1</span>
+              <h2 id="inspect-heading">Inspect overlay</h2>
+            </div>
+            <fieldset className="outline-switch" aria-label="Review overlay">
+              <legend>Review overlay</legend>
+              <label>
+                <input
+                  type="radio"
+                  name="review-overlay"
+                  value="labels"
+                  checked={outlineView === "labels"}
+                  onChange={() => setOutlineView("labels")}
+                />
+                Saved labels
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="review-overlay"
+                  value="outline"
+                  checked={outlineView === "outline"}
+                  onChange={() => setOutlineView("outline")}
+                />
+                Fitted outline
+              </label>
+            </fieldset>
+            <label className="check-control">
+              <input
+                type="checkbox"
+                checked={overlay}
+                onChange={(e) => setOverlay(e.target.checked)}
+              />
+              Overlay labels on the source plan
+            </label>
+          </section>
+
+          <section className="review-group" aria-labelledby="correct-heading">
+            <div className="review-group-heading">
+              <span>2</span>
+              <h2 id="correct-heading">Correct labels</h2>
+            </div>
+            <label>
+              Tool
+              <select
+                value={mode}
+                onChange={(e) => {
+                  setMode(e.target.value);
+                  if (e.target.value !== "inspect") setOutlineView("labels");
+                }}
+              >
+                <option value="inspect">Inspect</option>
+                <option value="brush">Correct labels</option>
+                <option value="scale">Set scale</option>
+              </select>
+            </label>
+            {mode === "brush" && (
+              <label>
+                Brush class
+                <select
+                  value={cls}
+                  onChange={(e) => setCls(Number(e.target.value))}
+                >
+                  {classes.map((c, i) => (
+                    <option key={c} value={i}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <div
+              className={"review-save-state" + (dirty ? " is-dirty" : "")}
+              role="status"
             >
-              !
-            </span>
-          );
-        })()}
-      </div>
-      <div className="controls">
-        {classes.map((c, i) => (
-          <small key={c}>
-            <i style={{ background: "rgb(" + palette[i].join(",") + ")" }} />{" "}
-            {c}
-          </small>
-        ))}
-      </div>
-      {dirty && (
-        <div className="controls">
-          <button onClick={save}>Save corrections</button>
+              <strong>{dirty ? "Unsaved changes" : "No unsaved changes"}</strong>
+              <span>
+                {dirty
+                  ? "Save before generating geometry."
+                  : "The plan is ready to inspect."}
+              </span>
+            </div>
+            {dirty && (
+              <div className="review-actions">
+                <button type="button" onClick={save}>
+                  Save corrections
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    if (undo.current) {
+                      labels.current = undo.current;
+                      paint(undo.current);
+                      undo.current = null;
+                    }
+                    setDirty(true);
+                  }}
+                >
+                  Undo last stroke
+                </button>
+              </div>
+            )}
+          </section>
+
+          <section className="review-group" aria-labelledby="calibrate-heading">
+            <div className="review-group-heading">
+              <span>3</span>
+              <h2 id="calibrate-heading">Calibrate and generate</h2>
+            </div>
+            <p className="review-help">
+              {points.length
+                ? `Reference points selected: ${points.length}.`
+                : "Plan dimensions will be estimated."}
+            </p>
+            {(mode === "scale" || points.length > 0) && (
+              <div className="calibration-controls">
+                <label>
+                  Known distance
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={distance}
+                    aria-invalid={Boolean(cal && !(cal.distance > 0))}
+                    onChange={(e) => setDistance(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Distance unit
+                  <select
+                    aria-label="Distance unit"
+                    value={unit}
+                    onChange={(e) => setUnit(e.target.value)}
+                  >
+                    {["m", "cm", "ft"].map((s) => (
+                      <option key={s}>{s}</option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setPoints([])}
+                >
+                  Clear points
+                </button>
+                <p className="review-help">Select two points on the plan.</p>
+              </div>
+            )}
+          </section>
+
+          <details className="review-details" open>
+            <summary>Optional vertical dimensions</summary>
+            <div className="review-details-content">
+              <label>
+                Measurement unit
+                <select
+                  aria-label="Vertical measurement unit"
+                  value={verticalUnit}
+                  onChange={(e) => setVerticalUnit(e.target.value)}
+                >
+                  {["m", "cm", "mm", "ft"].map((value) => (
+                    <option key={value}>{value}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="dimension-grid">
+                <label>
+                  Wall height ({verticalUnit})
+                  <input
+                    aria-label="Wall height"
+                    aria-invalid={
+                      dimensions.wall_height.trim() !== "" &&
+                      (!Number.isFinite(Number(dimensions.wall_height)) ||
+                        Number(dimensions.wall_height) <= 0)
+                    }
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={dimensions.wall_height}
+                    placeholder={
+                      "Current " +
+                      defaultInUnit(job.vertical_dimensions.wall_height) +
+                      " " +
+                      verticalUnit
+                    }
+                    onChange={(e) =>
+                      setDimensions((old) => ({
+                        ...old,
+                        wall_height: e.target.value,
+                      }))
+                    }
+                  />
+                </label>
+                <label>
+                  Door head height ({verticalUnit})
+                  <input
+                    aria-label="Default door head height"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={dimensions.door_head_height}
+                    placeholder={
+                      "Current " +
+                      defaultInUnit(job.vertical_dimensions.door_head_height) +
+                      " " +
+                      verticalUnit
+                    }
+                    onChange={(e) =>
+                      setDimensions((old) => ({
+                        ...old,
+                        door_head_height: e.target.value,
+                      }))
+                    }
+                  />
+                </label>
+                <label>
+                  Window sill height ({verticalUnit})
+                  <input
+                    aria-label="Default window sill height"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={dimensions.window_sill_height}
+                    placeholder={
+                      "Current " +
+                      defaultInUnit(
+                        job.vertical_dimensions.window_sill_height,
+                      ) +
+                      " " +
+                      verticalUnit
+                    }
+                    onChange={(e) =>
+                      setDimensions((old) => ({
+                        ...old,
+                        window_sill_height: e.target.value,
+                      }))
+                    }
+                  />
+                </label>
+                <label>
+                  Window head height ({verticalUnit})
+                  <input
+                    aria-label="Default window head height"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={dimensions.window_head_height}
+                    placeholder={
+                      "Current " +
+                      defaultInUnit(
+                        job.vertical_dimensions.window_head_height,
+                      ) +
+                      " " +
+                      verticalUnit
+                    }
+                    onChange={(e) =>
+                      setDimensions((old) => ({
+                        ...old,
+                        window_head_height: e.target.value,
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+              <p className="review-help">
+                Blank values retain this job's resolved measurements: wall{" "}
+                {job.vertical_dimensions.wall_height.toFixed(3)} m, door head{" "}
+                {job.vertical_dimensions.door_head_height.toFixed(3)} m, window
+                sill {job.vertical_dimensions.window_sill_height.toFixed(3)} m,
+                and window head{" "}
+                {job.vertical_dimensions.window_head_height.toFixed(3)} m.
+              </p>
+            </div>
+          </details>
+
+          <details className="review-details" open>
+            <summary>Optional opening overrides</summary>
+            <div className="review-details-content">
+              {detachedOpenings.length > 0 && (
+                <div className="detached-warning">
+                  <label>
+                    Detached opening warning
+                    <select
+                      aria-label="Detached opening warning"
+                      value={locatedDetached}
+                      onChange={(e) => {
+                        setLocatedDetached(e.target.value);
+                        setOutlineView("outline");
+                      }}
+                    >
+                      <option value="">Select a detached opening</option>
+                      {detachedOpenings.map((opening) => (
+                        <option
+                          key={opening.opening_id}
+                          value={opening.opening_id}
+                        >
+                          {opening.kind} — omitted from the generated mesh
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {locatedDetached && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        setOutlineView("labels");
+                        setLocatedDetached("");
+                        setMode("brush");
+                      }}
+                    >
+                      Return to review and brush
+                    </button>
+                  )}
+                </div>
+              )}
+              {openings.length > 0 ? (
+                <>
+                  <p className="review-help">
+                    Fitted opening widths use the{" "}
+                    {calibrated ? "calibrated" : "estimated"} plan scale.
+                  </p>
+                  <label>
+                    Hosted opening to override
+                    <select
+                      aria-label="Hosted opening to override"
+                      value={selectedOpening}
+                      onChange={(e) => setSelectedOpening(e.target.value)}
+                    >
+                      <option value="">Select an opening</option>
+                      {openings.map((opening, index) => {
+                        const ordinal =
+                          openings
+                            .slice(0, index + 1)
+                            .filter((item) => item.kind === opening.kind)
+                            .length;
+                        return (
+                          <option
+                            key={opening.opening_id}
+                            value={opening.opening_id}
+                          >
+                            {opening.kind === "door" ? "Door" : "Window"}{" "}
+                            {ordinal} —{" "}
+                            {(opening.width_px * planScale).toFixed(3)} m
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  {selected?.kind === "door" && (
+                    <>
+                      <label>
+                        Door head height ({verticalUnit})
+                        <input
+                          aria-label="Selected door head height"
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={selectedOverride.door_head_height || ""}
+                          placeholder={
+                            "Current " +
+                            defaultInUnit(
+                              savedSelectedOverride.door_head_height ??
+                                job.vertical_dimensions.door_head_height,
+                            ) +
+                            " " +
+                            verticalUnit
+                          }
+                          onChange={(e) =>
+                            setOverrides((old) => ({
+                              ...old,
+                              [selected.opening_id]: {
+                                ...old[selected.opening_id],
+                                door_head_height: e.target.value,
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+                      <p className="review-help">
+                        Fitted width: {selectedWidth.toFixed(3)} m (
+                        {calibrated ? "calibrated" : "estimated"} scale). Door
+                        structural height is {effectiveDoorHead.toFixed(3)} m
+                        from finished floor.
+                      </p>
+                    </>
+                  )}
+                  {selected?.kind === "window" && (
+                    <>
+                      <div className="dimension-grid">
+                        <label>
+                          Window sill height ({verticalUnit})
+                          <input
+                            aria-label="Selected window sill height"
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={selectedOverride.window_sill_height || ""}
+                            placeholder={
+                              "Current " +
+                              defaultInUnit(
+                                savedSelectedOverride.window_sill_height ??
+                                  job.vertical_dimensions.window_sill_height,
+                              ) +
+                              " " +
+                              verticalUnit
+                            }
+                            onChange={(e) =>
+                              setOverrides((old) => ({
+                                ...old,
+                                [selected.opening_id]: {
+                                  ...old[selected.opening_id],
+                                  window_sill_height: e.target.value,
+                                },
+                              }))
+                            }
+                          />
+                        </label>
+                        <label>
+                          Window head height ({verticalUnit})
+                          <input
+                            aria-label="Selected window head height"
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={selectedOverride.window_head_height || ""}
+                            placeholder={
+                              "Current " +
+                              defaultInUnit(
+                                savedSelectedOverride.window_head_height ??
+                                  job.vertical_dimensions.window_head_height,
+                              ) +
+                              " " +
+                              verticalUnit
+                            }
+                            onChange={(e) =>
+                              setOverrides((old) => ({
+                                ...old,
+                                [selected.opening_id]: {
+                                  ...old[selected.opening_id],
+                                  window_head_height: e.target.value,
+                                },
+                              }))
+                            }
+                          />
+                        </label>
+                      </div>
+                      <p className="review-help">
+                        Structural window height (head − sill):{" "}
+                        {(effectiveWindowHead - effectiveWindowSill).toFixed(3)}{" "}
+                        m. Clear opening between rails:{" "}
+                        {(
+                          effectiveWindowHead -
+                          effectiveWindowSill -
+                          2 * 0.035
+                        ).toFixed(3)}{" "}
+                        m.
+                      </p>
+                    </>
+                  )}
+                </>
+              ) : (
+                <p className="review-help">
+                  No hosted openings were detected in this mask.
+                </p>
+              )}
+              {revisionNotice && <p role="status">{revisionNotice}</p>}
+            </div>
+          </details>
+
+          {validationError && (
+            <p className="review-validation" role="alert">
+              {validationError}
+            </p>
+          )}
+          {error && (
+            <p className="review-validation" role="alert">
+              {error}
+            </p>
+          )}
           <button
-            onClick={() => {
-              if (undo.current) {
-                labels.current = undo.current;
-                paint(undo.current);
-                undo.current = null;
-              }
-              setDirty(true);
-            }}
+            type="button"
+            disabled={!ready || dirty || Boolean(validationError)}
+            onClick={submit}
           >
-            Undo last stroke
+            Confirm review and generate
           </button>
         </div>
-      )}
-      {dirty && outlineRevision !== null && (
-        <p role="status">
-          Unsaved brush edits are not included. The fitted outline represents
-          saved mask revision {outlineRevision}.
-        </p>
-      )}
-      {!dirty && outlineView === "outline" && outlineRevision !== null && (
-        <p>
-          Fitted outline from saved mask revision {outlineRevision}. It reflects
-          accepted local boundary fits and retains any fallback edges.
-        </p>
-      )}
-      {(mode === "scale" || points.length > 0) && (
-        <div className="controls">
-          <label>
-            Known distance{" "}
-            <input
-              type="number"
-              min="0"
-              step="any"
-              value={distance}
-              onChange={(e) => setDistance(e.target.value)}
-            />
-          </label>
-          <select
-            aria-label="Distance unit"
-            value={unit}
-            onChange={(e) => setUnit(e.target.value)}
-          >
-            {["m", "cm", "ft"].map((s) => (
-              <option key={s}>{s}</option>
-            ))}
-          </select>
-          <button onClick={() => setPoints([])}>Clear points</button>
-          <small>Select two points on the plan.</small>
-        </div>
-      )}
-      <p>
-        {points.length
-          ? "Reference points selected: " + points.length
-          : "Plan dimensions will be estimated."}
-      </p>
-      <section aria-label="Vertical dimensions">
-        <h3>Vertical dimensions</h3>
-        <label>
-          Measurement unit{" "}
-          <select
-            aria-label="Vertical measurement unit"
-            value={verticalUnit}
-            onChange={(e) => setVerticalUnit(e.target.value)}
-          >
-            {["m", "cm", "mm", "ft"].map((value) => (
-              <option key={value}>{value}</option>
-            ))}
-          </select>
-        </label>
-        <div className="controls">
-          <label>
-            Wall height above finished floor ({verticalUnit})
-            <input
-              aria-label="Wall height"
-              type="number"
-              min="0"
-              step="any"
-              value={dimensions.wall_height}
-              placeholder={
-                "Current " +
-                defaultInUnit(job.vertical_dimensions.wall_height) +
-                " " +
-                verticalUnit
-              }
-              onChange={(e) =>
-                setDimensions((old) => ({
-                  ...old,
-                  wall_height: e.target.value,
-                }))
-              }
-            />
-          </label>
-          <label>
-            Default door head height above finished floor ({verticalUnit})
-            <input
-              aria-label="Default door head height"
-              type="number"
-              min="0"
-              step="any"
-              value={dimensions.door_head_height}
-              placeholder={
-                "Current " +
-                defaultInUnit(job.vertical_dimensions.door_head_height) +
-                " " +
-                verticalUnit
-              }
-              onChange={(e) =>
-                setDimensions((old) => ({
-                  ...old,
-                  door_head_height: e.target.value,
-                }))
-              }
-            />
-          </label>
-          <label>
-            Default window sill height above finished floor ({verticalUnit})
-            <input
-              aria-label="Default window sill height"
-              type="number"
-              min="0"
-              step="any"
-              value={dimensions.window_sill_height}
-              placeholder={
-                "Current " +
-                defaultInUnit(job.vertical_dimensions.window_sill_height) +
-                " " +
-                verticalUnit
-              }
-              onChange={(e) =>
-                setDimensions((old) => ({
-                  ...old,
-                  window_sill_height: e.target.value,
-                }))
-              }
-            />
-          </label>
-          <label>
-            Default window head height above finished floor ({verticalUnit})
-            <input
-              aria-label="Default window head height"
-              type="number"
-              min="0"
-              step="any"
-              value={dimensions.window_head_height}
-              placeholder={
-                "Current " +
-                defaultInUnit(job.vertical_dimensions.window_head_height) +
-                " " +
-                verticalUnit
-              }
-              onChange={(e) =>
-                setDimensions((old) => ({
-                  ...old,
-                  window_head_height: e.target.value,
-                }))
-              }
-            />
-          </label>
-        </div>
-        <p>
-          Blank values retain this job's resolved measurements: wall{" "}
-          {job.vertical_dimensions.wall_height.toFixed(3)} m, door head{" "}
-          {job.vertical_dimensions.door_head_height.toFixed(3)} m, window sill{" "}
-          {job.vertical_dimensions.window_sill_height.toFixed(3)} m, window
-          head {job.vertical_dimensions.window_head_height.toFixed(3)} m.
-          Window frame members are 35 mm where the opening allows; opening
-          bounds and plan scale are unchanged by height inputs.
-        </p>
-        {detachedOpenings.length > 0 && (
-          <div className="controls">
-            <label>
-              Detached opening warning{" "}
-              <select
-                aria-label="Detached opening warning"
-                value={locatedDetached}
-                onChange={(e) => {
-                  setLocatedDetached(e.target.value);
-                  setOutlineView("outline");
-                }}
-              >
-                <option value="">Select a detached opening</option>
-                {detachedOpenings.map((opening) => (
-                  <option key={opening.opening_id} value={opening.opening_id}>
-                    {opening.kind} — omitted from the generated mesh
-                  </option>
-                ))}
-              </select>
-            </label>
-            {locatedDetached && (
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => {
-                  setOutlineView("labels");
-                  setLocatedDetached("");
-                  setMode("brush");
-                }}
-              >
-                Return to review and brush
-              </button>
-            )}
-          </div>
-        )}
-        {openings.length > 0 && (
-          <>
-            <p>
-              Fitted opening widths use the {calibrated ? "calibrated" : "estimated"}{" "}
-              plan scale.
-            </p>
-            <label>
-              Hosted opening to override{" "}
-              <select
-                aria-label="Hosted opening to override"
-                value={selectedOpening}
-                onChange={(e) => setSelectedOpening(e.target.value)}
-              >
-                <option value="">Select an opening</option>
-                {openings.map((opening, index) => {
-                  const ordinal =
-                    openings
-                      .slice(0, index + 1)
-                      .filter((item) => item.kind === opening.kind).length;
-                  return (
-                    <option key={opening.opening_id} value={opening.opening_id}>
-                      {opening.kind === "door" ? "Door" : "Window"} {ordinal} —{" "}
-                      {(opening.width_px * planScale).toFixed(3)} m
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
-          </>
-        )}
-        {selected?.kind === "door" && (
-          <>
-            <label>
-              Door head height above finished floor for this opening ({verticalUnit})
-              <input
-                aria-label="Selected door head height"
-                type="number"
-                min="0"
-                step="any"
-                value={selectedOverride.door_head_height || ""}
-                placeholder={
-                  "Current " +
-                  defaultInUnit(
-                    savedSelectedOverride.door_head_height ??
-                      job.vertical_dimensions.door_head_height,
-                  ) +
-                  " " +
-                  verticalUnit
-                }
-                onChange={(e) =>
-                  setOverrides((old) => ({
-                    ...old,
-                    [selected.opening_id]: {
-                      ...old[selected.opening_id],
-                      door_head_height: e.target.value,
-                    },
-                  }))
-                }
-              />
-            </label>
-            <p>
-              Fitted width: {selectedWidth.toFixed(3)} m (
-              {calibrated ? "calibrated" : "estimated"} scale). Door structural
-              height is {effectiveDoorHead.toFixed(3)} m from finished floor.
-              A square opening needs matching width and height.
-            </p>
-          </>
-        )}
-        {selected?.kind === "window" && (
-          <>
-            <div className="controls">
-              <label>
-                Window sill height above finished floor for this opening ({verticalUnit})
-                <input
-                  aria-label="Selected window sill height"
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={selectedOverride.window_sill_height || ""}
-                  placeholder={
-                    "Current " +
-                    defaultInUnit(
-                      savedSelectedOverride.window_sill_height ??
-                        job.vertical_dimensions.window_sill_height,
-                    ) +
-                    " " +
-                    verticalUnit
-                  }
-                  onChange={(e) =>
-                    setOverrides((old) => ({
-                      ...old,
-                      [selected.opening_id]: {
-                        ...old[selected.opening_id],
-                        window_sill_height: e.target.value,
-                      },
-                    }))
-                  }
-                />
-              </label>
-              <label>
-                Window structural head height above finished floor ({verticalUnit})
-                <input
-                  aria-label="Selected window head height"
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={selectedOverride.window_head_height || ""}
-                  placeholder={
-                    "Current " +
-                    defaultInUnit(
-                      savedSelectedOverride.window_head_height ??
-                        job.vertical_dimensions.window_head_height,
-                    ) +
-                    " " +
-                    verticalUnit
-                  }
-                  onChange={(e) =>
-                    setOverrides((old) => ({
-                      ...old,
-                      [selected.opening_id]: {
-                        ...old[selected.opening_id],
-                        window_head_height: e.target.value,
-                      },
-                    }))
-                  }
-                />
-              </label>
-            </div>
-            <p>
-              Structural window height (head − sill):{" "}
-              {(effectiveWindowHead - effectiveWindowSill).toFixed(3)} m.
-              Clear opening between rails:{" "}
-              {(
-                effectiveWindowHead -
-                effectiveWindowSill -
-                2 * 0.035
-              ).toFixed(3)}{" "}
-              m.
-              {Math.abs(
-                effectiveWindowHead -
-                  effectiveWindowSill -
-                  selectedWidth,
-              ) <= 0.0001
-                ? " Structural opening is square."
-                : " To make it square, set structural height equal to width."}
-            </p>
-          </>
-        )}
-        {revisionNotice && <p role="status">{revisionNotice}</p>}
-      </section>
-      {error && <p role="alert">{error}</p>}
-      <button
-        disabled={
-          !ready ||
-          dirty ||
-          points.length === 1 ||
-          Boolean(cal && !(cal.distance > 0))
-        }
-        onClick={submit}
-      >
-        Confirm review and generate
-      </button>
+      </div>
     </fieldset>
   );
 }
