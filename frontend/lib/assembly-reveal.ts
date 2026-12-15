@@ -1,8 +1,8 @@
 import * as THREE from "three";
 import { semanticPalette } from "./jobs";
 
-export const ASSEMBLY_DURATION_SECONDS = 6.9;
-export const ASSEMBLY_FADE_START_SECONDS = 6.1;
+export const ASSEMBLY_PARTICLE_FADE_IN_SECONDS = 0.16;
+export const ASSEMBLY_SURFACE_FADE_SECONDS = 0.55;
 
 const ROLL_PHASE_END = 0.32;
 const ROLL_RATE_RADIANS_PER_SECOND = 5.6 * Math.PI * 0.5;
@@ -16,8 +16,11 @@ export type AssemblyTargets = {
   delays: Float32Array;
   durations: Float32Array;
   sizes: Float32Array;
-  climbSteps: Float32Array;
+  meshIndices: Uint32Array;
+  meshSettleTimes: Float32Array;
+  sourceMeshes: THREE.Mesh[];
   roles: Uint8Array;
+  duration: number;
   groundY: number;
   cubeSize: number;
   footprintMinX: number;
@@ -34,7 +37,6 @@ export type AssemblyPoseScratch = {
   scale: THREE.Vector3;
   axis: THREE.Vector3;
   rollEndQuaternion: THREE.Quaternion;
-  rotationMatrix: THREE.Matrix4;
   identityQuaternion: THREE.Quaternion;
 };
 
@@ -104,7 +106,6 @@ export function createAssemblyPoseScratch(): AssemblyPoseScratch {
     scale: new THREE.Vector3(),
     axis: new THREE.Vector3(),
     rollEndQuaternion: new THREE.Quaternion(),
-    rotationMatrix: new THREE.Matrix4(),
     identityQuaternion: new THREE.Quaternion(),
   };
 }
@@ -121,8 +122,8 @@ export function selectAssemblyProfile({
     viewportArea < 350000 ||
     devicePixelRatio >= 2;
   return {
-    fragmentCount: lightweight ? 1000 : 2500,
-    pixelRatio: Math.min(devicePixelRatio, lightweight ? 1 : 1.5),
+    fragmentCount: lightweight ? 750 : 1800,
+    pixelRatio: Math.min(devicePixelRatio, lightweight ? 1 : 1.25),
     lightweight,
   };
 }
@@ -143,13 +144,13 @@ function supportHalfHeight(
   cubeSize: number,
   instanceScale: number,
   quaternion: THREE.Quaternion,
-  rotationMatrix: THREE.Matrix4,
 ) {
-  rotationMatrix.makeRotationFromQuaternion(quaternion);
-  const elements = rotationMatrix.elements;
+  const { x, y, z, w } = quaternion;
   return (
     (cubeSize * instanceScale * 0.5) *
-    (Math.abs(elements[1]) + Math.abs(elements[5]) + Math.abs(elements[9]))
+    (Math.abs(2 * (x * y + z * w)) +
+      Math.abs(1 - 2 * (x * x + z * z)) +
+      Math.abs(2 * (y * z - x * w)))
   );
 }
 
@@ -157,8 +158,7 @@ export function updateAssemblyParticlePose(
   targets: AssemblyTargets,
   index: number,
   elapsed: number,
-  roleProgress: number,
-  visible: boolean,
+  visibilityProgress: number,
   scratch: AssemblyPoseScratch,
 ) {
   const offset = index * 3;
@@ -197,13 +197,11 @@ export function updateAssemblyParticlePose(
       targets.cubeSize,
       instanceScale,
       quaternion,
-      scratch.rotationMatrix,
     );
     const endSupport = supportHalfHeight(
       targets.cubeSize,
       instanceScale,
       scratch.rollEndQuaternion,
-      scratch.rotationMatrix,
     );
     const endY = groundY + endSupport;
     const pathY =
@@ -227,32 +225,38 @@ export function updateAssemblyParticlePose(
       targets.cubeSize,
       instanceScale,
       quaternion,
-      scratch.rotationMatrix,
     );
     const identitySupport = targets.cubeSize * instanceScale * 0.5;
     const totalRise = Math.max(0, targetY - groundY - identitySupport);
-    const steps = Math.max(1, targets.climbSteps[index]);
-    const stepHeight = totalRise / steps;
-    const stepPosition = climb * steps;
-    const stepIndex = Math.min(steps, Math.floor(stepPosition));
-    const stepFraction = stepIndex === steps ? 0 : stepPosition - stepIndex;
-    const easedStep = smoothstep(stepFraction);
-    const climbed = Math.min(
-      totalRise,
-      stepIndex * stepHeight + easedStep * stepHeight,
-    );
+    const climbed = totalRise * smoothstep(climb);
 
     position.x = targets.targets[offset];
     position.y = groundY + support + climbed;
     position.z = targets.targets[offset + 2];
   }
 
-  scratch.scale.setScalar(
-    visible ? instanceScale * roleProgress : 0.001,
+  scratch.scale.setScalar(instanceScale * visibilityProgress);
+}
+
+export function assemblySurfaceProgress(elapsed: number, settleTime: number) {
+  return assemblyProgress(elapsed, settleTime, ASSEMBLY_SURFACE_FADE_SECONDS);
+}
+
+export function assemblyParticleVisibility(
+  elapsed: number,
+  delay: number,
+  surfaceProgress: number,
+) {
+  const fadeIn = assemblyProgress(
+    elapsed,
+    delay,
+    ASSEMBLY_PARTICLE_FADE_IN_SECONDS,
   );
+  return fadeIn * (1 - THREE.MathUtils.clamp(surfaceProgress, 0, 1));
 }
 
 type WeightedMesh = {
+  mesh: THREE.Mesh;
   triangles: { a: THREE.Vector3; b: THREE.Vector3; c: THREE.Vector3; area: number }[];
   area: number;
   role: AssemblyRole;
@@ -325,7 +329,7 @@ export function buildAssemblyTargets(
     } else if (name.includes("floor")) {
       role = ASSEMBLY_ROLE.floor;
     }
-    weighted.push({ triangles, area: meshArea, role });
+    weighted.push({ mesh: object, triangles, area: meshArea, role });
   });
 
   const totalArea = weighted.reduce((sum, mesh) => sum + mesh.area, 0);
@@ -339,8 +343,11 @@ export function buildAssemblyTargets(
       delays: new Float32Array(0),
       durations: new Float32Array(0),
       sizes: new Float32Array(0),
-      climbSteps: new Float32Array(0),
+      meshIndices: new Uint32Array(0),
+      meshSettleTimes: new Float32Array(0),
+      sourceMeshes: [],
       roles: new Uint8Array(0),
+      duration: 0,
       groundY: 0,
       cubeSize: 0,
       footprintMinX: 0,
@@ -405,7 +412,8 @@ export function buildAssemblyTargets(
   const delays = new Float32Array(count);
   const durations = new Float32Array(count);
   const sizes = new Float32Array(count);
-  const climbSteps = new Float32Array(count);
+  const meshIndices = new Uint32Array(count);
+  const meshSettleTimes = new Float32Array(weighted.length);
   const roles = new Uint8Array(count);
   let offset = 0;
 
@@ -440,6 +448,7 @@ export function buildAssemblyTargets(
       targets[ti + 1] = ty;
       targets[ti + 2] = tz;
       roles[offset] = mesh.role;
+      meshIndices[offset] = meshIndex;
       const role = mesh.role;
 
       const footprintX = size.x > 0
@@ -523,12 +532,16 @@ export function buildAssemblyTargets(
         durations[offset] = 3.2 + random() * 0.2;
       } else {
         delays[offset] =
-          0.4 +
+          0.35 +
           (course / Math.max(courseCount - 1, 1)) * 0.65 +
           (section % 5) * 0.015 +
           random() * 0.05;
         durations[offset] = 4.9 + random() * 0.2;
       }
+      meshSettleTimes[meshIndex] = Math.max(
+        meshSettleTimes[meshIndex],
+        delays[offset] + durations[offset],
+      );
       const horizontalDistance = Math.hypot(
         tx - patchX,
         tz - patchZ,
@@ -544,16 +557,13 @@ export function buildAssemblyTargets(
         (ROLL_RATE_RADIANS_PER_SECOND * durations[offset]) /
           ((1.5 * 1.5) / ROLL_PHASE_END),
       );
-      climbSteps[offset] = THREE.MathUtils.clamp(
-        Math.ceil(
-          Math.max(0, ty - box.min.y - cubeSize * instanceScale * 0.5) /
-            (cubeSize * instanceScale),
-        ),
-        1,
-        40,
-      );
       offset++;
     }
+  }
+
+  let latestSettleTime = 0;
+  for (const settleTime of meshSettleTimes) {
+    latestSettleTime = Math.max(latestSettleTime, settleTime);
   }
 
   return {
@@ -565,8 +575,11 @@ export function buildAssemblyTargets(
     delays,
     durations,
     sizes,
-    climbSteps,
+    meshIndices,
+    meshSettleTimes,
+    sourceMeshes: weighted.map((mesh) => mesh.mesh),
     roles,
+    duration: latestSettleTime + ASSEMBLY_SURFACE_FADE_SECONDS,
     groundY: box.min.y,
     cubeSize,
     footprintMinX: box.min.x,
