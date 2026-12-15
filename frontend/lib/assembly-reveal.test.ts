@@ -3,6 +3,8 @@ import test from "node:test";
 import * as THREE from "three";
 import {
   ASSEMBLY_ROLE,
+  assemblyFragmentColor,
+  assemblyRoleFromValue,
   assemblyProgress,
   buildAssemblyTargets,
   selectAssemblyProfile,
@@ -106,6 +108,26 @@ test("uses a floor-first role-aware timeline and caps fragments", () => {
   assert.ok(targets.delays.every((delay) => delay >= 0));
   assert.ok(targets.durations.every((duration) => duration > 0));
   assert.equal(targets.count, 600);
+  for (let i = 0; i < targets.count; i++) {
+    const role = targets.roles[i];
+    const startX = targets.starts[i * 3];
+    const startZ = targets.starts[i * 3 + 2];
+    if (role === ASSEMBLY_ROLE.floor) {
+      assert.ok(
+        startX >= targets.footprintMinX &&
+          startX <= targets.footprintMaxX &&
+          startZ >= targets.footprintMinZ &&
+          startZ <= targets.footprintMaxZ,
+      );
+    } else {
+      assert.ok(
+        startX < targets.footprintMinX ||
+          startX > targets.footprintMaxX ||
+          startZ < targets.footprintMinZ ||
+          startZ > targets.footprintMaxZ,
+      );
+    }
+  }
 });
 
 test("selects conservative normal and lightweight profiles", () => {
@@ -138,4 +160,12 @@ test("uses elapsed-time smoothing independent of frame rate", () => {
   assert.equal(assemblyProgress(0, 1, 2), 0);
   assert.equal(assemblyProgress(2, 1, 2), 0.5);
   assert.equal(assemblyProgress(4, 1, 2), 1);
+});
+
+test("uses the canonical semantic palette for fragment roles", () => {
+  assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.wall).getHexString(), "b8c0cc");
+  assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.door).getHexString(), "c76b43");
+  assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.window).getHexString(), "38bdf8");
+  assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.floor).getHexString(), "e5d3b3");
+  assert.throws(() => assemblyRoleFromValue(99), RangeError);
 });
