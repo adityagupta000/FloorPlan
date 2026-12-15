@@ -62,19 +62,24 @@ def snapshot(store, dest, restore=False):
             store.connection(True) as conn,
             sqlite3.connect(stage / "jobs.sqlite") as target,
         ):
+            cutoff = now()
+            source_version = conn.execute("PRAGMA user_version").fetchone()[0]
             target.executescript("\n".join(conn.iterdump()))
-            target.execute("PRAGMA user_version=1")
+            target.execute(f"PRAGMA user_version={source_version}")
             target.execute("DELETE FROM worker")
             target.execute("DELETE FROM admissions")
             target.execute("PRAGMA foreign_keys=ON")
             target.execute(
                 "DELETE FROM artifacts WHERE job IN (SELECT id FROM jobs WHERE expires_at<=?)",
-                (now(),),
+                (cutoff,),
             )
-            target.execute("DELETE FROM jobs WHERE expires_at<=?", (now(),))
+            target.execute("DELETE FROM jobs WHERE expires_at<=?", (cutoff,))
             target.execute(
                 "UPDATE jobs SET state='failed',error_code='interrupted',revision=revision+1,attempt=NULL,deadline=NULL WHERE attempt IS NOT NULL"
             )
+            target.commit()
+            if target.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("Snapshot foreign-key check failed")
             for row in target.execute("SELECT job,key FROM artifacts"):
                 job, key = row
                 if uuid.UUID(key).hex != key:
