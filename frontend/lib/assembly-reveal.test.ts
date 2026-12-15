@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
 import {
+  ASSEMBLY_PARTICLE_FADE_IN_SECONDS,
   ASSEMBLY_ROLE,
+  ASSEMBLY_SURFACE_FADE_SECONDS,
+  assemblyParticleVisibility,
   assemblyFragmentColor,
   assemblyRoleFromValue,
   assemblyProgress,
+  assemblySurfaceProgress,
   buildAssemblyTargets,
   createAssemblyParticleMaterial,
   createAssemblyPoseScratch,
@@ -39,6 +43,8 @@ test("samples nested nonuniformly scaled meshes in world space", () => {
   const targets = buildAssemblyTargets(root, 2500, 123456);
   assert.equal(targets.count, 2500);
   assert.equal(targets.targets.length, 2500 * 3);
+  assert.equal(targets.meshIndices.length, targets.count);
+  assert.equal(targets.meshSettleTimes.length, targets.sourceMeshes.length);
   assert.ok(targets.targets.every((value) => Number.isFinite(value)));
   assert.ok(targets.starts.every((value) => Number.isFinite(value)));
   assert.ok(targets.controls.every((value) => Number.isFinite(value)));
@@ -46,6 +52,7 @@ test("samples nested nonuniformly scaled meshes in world space", () => {
   assert.ok(targets.rollAngles.every((value) => Number.isFinite(value)));
   assert.ok(targets.groundY < 1);
   assert.ok(targets.cubeSize > 0);
+  const expectedMeshSettleTimes = new Float32Array(targets.sourceMeshes.length);
   let windowSamples = 0;
   for (let i = 0; i < targets.count; i++) {
     const offset = i * 3;
@@ -57,8 +64,24 @@ test("samples nested nonuniformly scaled meshes in world space", () => {
         startHeight <= targets.cubeSize * 4,
     );
     if (targets.roles[i] === ASSEMBLY_ROLE.window) windowSamples++;
+    const meshIndex = targets.meshIndices[i];
+    expectedMeshSettleTimes[meshIndex] = Math.max(
+      expectedMeshSettleTimes[meshIndex],
+      targets.delays[i] + targets.durations[i],
+    );
   }
   assert.ok(windowSamples >= 10);
+  for (let i = 0; i < expectedMeshSettleTimes.length; i++) {
+    assert.ok(
+      targets.meshSettleTimes[i] + 1e-5 >= expectedMeshSettleTimes[i],
+      `source mesh ${i} settles before its last particle`,
+    );
+    assert.equal(targets.sourceMeshes[i].name, i === 0 ? "floor" : "window");
+  }
+  assert.ok(
+    targets.duration + 1e-5 >=
+      Math.max(...expectedMeshSettleTimes) + ASSEMBLY_SURFACE_FADE_SECONDS,
+  );
 });
 
 test("uses a floor-first role-aware timeline and caps fragments", () => {
@@ -145,12 +168,12 @@ test("selects conservative normal and lightweight profiles", () => {
   });
 
   assert.deepEqual(normal, {
-    fragmentCount: 2500,
+    fragmentCount: 1800,
     pixelRatio: 1,
     lightweight: false,
   });
   assert.deepEqual(lightweight, {
-    fragmentCount: 1000,
+    fragmentCount: 750,
     pixelRatio: 1,
     lightweight: true,
   });
@@ -160,6 +183,47 @@ test("uses elapsed-time smoothing independent of frame rate", () => {
   assert.equal(assemblyProgress(0, 1, 2), 0);
   assert.equal(assemblyProgress(2, 1, 2), 0.5);
   assert.equal(assemblyProgress(4, 1, 2), 1);
+});
+
+test("fades particles in when they start and reveals source meshes after settling", () => {
+  const delay = 1;
+  const settleTime = 3;
+
+  assert.equal(assemblyParticleVisibility(delay, delay, 0), 0);
+  assert.equal(
+    assemblyParticleVisibility(
+      delay + ASSEMBLY_PARTICLE_FADE_IN_SECONDS,
+      delay,
+      0,
+    ),
+    1,
+  );
+  assert.equal(assemblySurfaceProgress(settleTime, settleTime), 0);
+  assert.ok(
+    Math.abs(
+      assemblySurfaceProgress(
+        settleTime + ASSEMBLY_SURFACE_FADE_SECONDS / 2,
+        settleTime,
+      ) - 0.5,
+    ) < 1e-12,
+  );
+  assert.ok(
+    Math.abs(
+      assemblyParticleVisibility(
+        settleTime + ASSEMBLY_SURFACE_FADE_SECONDS / 2,
+        delay,
+        0.5,
+      ) - 0.5,
+    ) < 1e-12,
+  );
+  assert.equal(
+    assemblyParticleVisibility(
+      settleTime + ASSEMBLY_SURFACE_FADE_SECONDS,
+      delay,
+      1,
+    ),
+    0,
+  );
 });
 
 test("keeps the rolling-to-climb trajectory continuous at 240 Hz", (context) => {
@@ -185,7 +249,7 @@ test("keeps the rolling-to-climb trajectory continuous at 240 Hz", (context) => 
   let maximumRotationStep = 0;
   let maximumPositionContext = "";
 
-  for (let frame = 0; frame <= 6.9 * 240; frame++) {
+  for (let frame = 0; frame <= targets.duration * 240; frame++) {
     const elapsed = frame / 240;
     for (let selected = 0; selected < indices.length; selected++) {
       const index = indices[selected];
@@ -194,7 +258,6 @@ test("keeps the rolling-to-climb trajectory continuous at 240 Hz", (context) => 
         index,
         elapsed,
         1,
-        true,
         scratch,
       );
       const previousPose = previous[selected];
@@ -232,7 +295,13 @@ test("keeps the rolling-to-climb trajectory continuous at 240 Hz", (context) => 
   );
 
   for (const index of indices) {
-    updateAssemblyParticlePose(targets, index, 6.9, 1, true, scratch);
+    updateAssemblyParticlePose(
+      targets,
+      index,
+      targets.delays[index] + targets.durations[index],
+      1,
+      scratch,
+    );
     assert.ok(
       scratch.position.distanceTo(
         new THREE.Vector3(
