@@ -25,6 +25,7 @@ export function ProcessingWorkflow() {
     [openings, setOpenings] = useState<HostedOpening[]>([]),
     [openingCache, setOpeningCache] = useState<OpeningCache | null>(null);
   const generation = useRef(0);
+  const fileInput = useRef<HTMLInputElement>(null);
   const pending = Boolean(job && /_(queued|running)$/.test(job.state));
   useEffect(() => {
     if (!session || !pending) return;
@@ -140,6 +141,11 @@ export function ProcessingWorkflow() {
     setOpeningCache(null);
     setBusy(false);
   }
+  function chooseAnother() {
+    setError("");
+    setFile(null);
+    if (fileInput.current) fileInput.current.value = "";
+  }
   async function action(
     stage: "upload" | "segment" | "geometry",
     geometry: ReviewValues | null = null,
@@ -214,26 +220,48 @@ export function ProcessingWorkflow() {
         ? 3
         : 2;
   return (
-    <section id="workflow" className="py-16 px-4">
-      <div className="mx-auto max-w-3xl">
+    <section id="workflow" className="workspace-section">
+      <div className="workspace-shell">
         <StepIndicator currentStep={step} />
         <div className="work-panel">
           {!job && (
             <>
-              <h2>Upload a floor plan</h2>
-              <p>
-                Choose a PNG or JPEG, up to 16 MiB. Keep this tab open to access
-                the result.
+              <div className="workspace-intro">
+                <h1>Upload a floor plan</h1>
+                <p>
+                  Turn a 2D plan into a reviewable 3D model you can inspect and
+                  download.
+                </p>
+              </div>
+              <p className="file-guidance" id="file-guidance">
+                PNG or JPEG · Up to 16 MiB
               </p>
-              <input
-                aria-label="Floor plan image"
-                type="file"
-                accept="image/png,image/jpeg"
-                onChange={(e) => setFile(e.target.files?.[0] || null)}
-              />
-              <button disabled={!file || busy} onClick={() => action("upload")}>
-                Upload plan
-              </button>
+              <div className="upload-controls">
+                <input
+                  ref={fileInput}
+                  className="sr-only"
+                  id="floor-plan-file"
+                  aria-describedby="file-guidance file-name"
+                  type="file"
+                  accept="image/png,image/jpeg"
+                  onChange={(e) => {
+                    setFile(e.target.files?.[0] || null);
+                    setError("");
+                  }}
+                />
+                <label className="file-picker" htmlFor="floor-plan-file">
+                  {file ? "Replace file" : "Choose file"}
+                </label>
+                <p id="file-name" className="file-name" title={file?.name}>
+                  {file?.name || "No file selected"}
+                </p>
+                <button
+                  disabled={!file || busy}
+                  onClick={() => action("upload")}
+                >
+                  Upload plan
+                </button>
+              </div>
             </>
           )}
           {job?.state === "uploaded" && (
@@ -312,7 +340,16 @@ export function ProcessingWorkflow() {
             .map((x) => (
               <p key={x}>{x.replaceAll("_", " ")}</p>
             ))}
-          {error && <p role="alert">{error}</p>}
+          {error && (
+            <div className="error-message" role="alert">
+              <p>{error}</p>
+              {!job && (
+                <button className="secondary" onClick={chooseAnother}>
+                  Choose another file
+                </button>
+              )}
+            </div>
+          )}
           {job && (
             <button disabled={busy} className="secondary" onClick={reset}>
               Start over
