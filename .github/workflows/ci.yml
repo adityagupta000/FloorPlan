@@ -1,80 +1,85 @@
-
 name: FloorPlan3D
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: floorplan3d-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout repository
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
-      # 2. Setup Python with pip caching
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: backend/requirements.txt
 
-      # 3. Setup Node with npm caching
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      # 4. Install Python dependencies
       - name: Install Python dependencies
         run: |
+          python -m pip install --upgrade pip
           python -m pip install -r backend/requirements.txt \
             opencv-python-headless==4.11.0.86 \
             pytest==8.4.2 \
             playwright
 
-      # 5. Python tests
       - name: Run Python tests
         run: python -m pytest -q tests
 
-      # 6. Install frontend dependencies and run checks
       - name: Install frontend dependencies
-        run: npm ci
         working-directory: frontend
+        run: npm ci
 
       - name: Frontend typecheck and production build
-        run: npm run typecheck && npm run build
         working-directory: frontend
+        run: npm run typecheck && npm run build
 
-      # 7. Determine installed Playwright version
       - name: Get Playwright version
         id: playwright-version
         run: |
           VERSION=$(python -c "from importlib.metadata import version; print(version('playwright'))")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      # 8. Cache Chromium browser downloads
       - name: Cache Playwright browsers
+        id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}
 
-      # 9. Install Chromium and Linux dependencies
       - name: Install Playwright Chromium
-        run: python -m playwright install --with-deps chromium
+        run: |
+          python -m playwright install chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install-deps chromium
+          fi
 
-      # 10. Browser smoke tests
       - name: Run browser smoke tests
         run: python -m tests.browser_smoke
         env:
           CHROMIUM: ""
 
-      # 11. Setup Docker Buildx
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 12. Docker build with GitHub Actions layer caching
       - name: Build backend Docker image
         run: |
           docker buildx build \
