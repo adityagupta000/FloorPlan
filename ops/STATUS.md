@@ -71,3 +71,48 @@ The supported supervisor target is single-host Linux. Do not share one SQLite fi
 4. Measure real peak RSS and stage times under repeat and concurrent uploads. Monitor queue depth, 429/503 responses, free disk and the oldest pending job. Configure operator alert delivery. Rehearse a worker timeout, disk-full and host restart in staging.
 5. Back up private state, restore into a fresh volume, verify hashes and authorized reads after changing the clock past expiry. Record measured recovery objectives. Check prior version/schema compatibility and test rollback with admissions drained.
 6. Approve TLS, policy, release, migration and any scheduled deletion separately. After an authorized deployment run a synthetic canary and record its result. Do not re-enable the former unowned download route to roll back.
+
+## Phase 5 staging qualification
+
+**Disposition: HOLD.** Staging was qualified on 2026-12-15 from runtime-tested
+source `51c5f5bc5047db1270a5dd64a2cabd80c6058adf`. The API now expects the
+verified Phase 4 identity
+`bd08440399f022326bbe4f88524bab97ac5bed4f5f03a84b011ecbf6cecab9ed:stretch:4:cpu`;
+readiness returned 503 for a mismatched identity and 200 for the configured
+identity. The API, worker and web images were rebuilt under their existing
+names. Caddy was recreated from its existing image. The jobs and certificate
+volumes were retained.
+
+The sample completed upload, segmentation, review-state retrieval, geometry
+and protected GLB/OBJ downloads through the staging API. Artifact sizes and
+SHA-256 values matched the private database records, and both files reimported
+with nonempty geometry and finite bounds. Enqueue-to-review was 7.010 s
+(worker stage 6.427 s; polling-observed queue estimate 0.56 s); geometry
+enqueue-to-completion was 2.161 s (worker stage 1.546 s; queue estimate
+0.553 s). Upload took 2.219 s. These are one-plan observations, not latency
+percentiles. Worker recreation reached readiness in 33.65 s; no OOM was
+reported. Sampled idle worker memory was about 810 MiB; peak memory was not
+measured.
+
+The HTTPS staging UI is blocked by its current CSP: `script-src 'self'`
+prevents the inline Next.js scripts from running, producing React error #412
+and leaving upload disabled. A successful synthetic browser smoke is recorded
+separately; on Windows it required a test-only adapter for directory
+`fsync`, so it does not verify Linux storage durability. The CSP fix is outside
+the permitted Phase 5 file scope. The real trained-model UI workflow, public
+ingress, proxy-chain security, rate limits, certificate renewal, host
+scheduling/alerts and production behavior remain unverified.
+
+The Linux Python suite passed (56 tests and 22 subtests), as did
+`tests/model_smoke.py`, frontend `npm ci`, assembly tests, typecheck and
+production build. The model smoke uses an untrained fixture and is not trained
+model quality evidence. No permissioned holdout or trusted training class
+order metadata was available. Disposable backup/restore and cleanup drills
+passed, but the operator age recipient and separate backup destination are
+not configured; no live backup or host-loss recovery is claimed. A local
+pre-rebuild image archive was hash-verified, but rollback was not rehearsed
+and the archive is not an immutable external recovery reference.
+
+No production deployment, release, cutover, public exposure or PR creation
+was performed. Detailed identities and evidence are in
+[docs/release.md](../docs/release.md).

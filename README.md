@@ -209,3 +209,23 @@ pruning is intentionally disabled; configure retention independently and only
 after a retention policy is approved.
 
 Read [ops/STATUS.md](ops/STATUS.md) for verified behavior, design defaults, known limits and remaining signoff. The original six-phase specification is in [docs/README.md](docs/README.md).
+
+## Phase 5 staging qualification
+
+The runtime-tested source revision is `51c5f5bc5047db1270a5dd64a2cabd80c6058adf`.
+The existing `floorplan3d` Compose project now supplies the Phase 4 model
+identity to API readiness. The staged API, worker and web images were rebuilt;
+the existing Caddy image was reused. No production deployment or public
+ingress was exercised.
+
+The real sample completed through the staging API, and its GLB/OBJ downloads
+matched the stored artifact sizes and SHA-256 values. The staging browser UI
+did not hydrate: the current Caddy CSP blocks Next.js inline scripts, leaving
+upload disabled. This remains a release blocker; the Caddy configuration was
+outside the Phase 5 change scope. The synthetic browser smoke passed
+separately, using a Windows-only test adapter for unsupported directory
+`fsync`; it is not storage-durability evidence.
+
+See [docs/release.md](docs/release.md) for image identities, stage timings,
+test results, recovery evidence and unverified release gates. The disposition
+remains **HOLD** pending the listed blockers and explicit production approval.

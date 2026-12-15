@@ -52,3 +52,135 @@ source-space class-ID masks were supplied. No acceptance threshold or
 quality score is claimed. Training class order, preprocessing/TTA release
 metadata and independent target-host queue/peak-memory repetitions remain
 missing.
+
+## Phase 5 staging evidence
+
+**Disposition: HOLD.** Qualification was performed against the existing
+`floorplan3d` staging Compose project on 2026-12-15. The runtime-tested source
+SHA was `51c5f5bc5047db1270a5dd64a2cabd80c6058adf`, based on merged
+`origin/main` `8509a7e11d051b05a20434fe8a9354e38497d896`. The phase branch is
+`fix/phase5-release-qualification`. No production deployment, release,
+cutover, public exposure or PR creation was performed.
+
+### Release identity
+
+- API image `floorplan3d-api:latest`: local image ID
+  `sha256:cc649ccf65429a6e9c2ec5f74980b993843269f6e2e4d11fe57a7ae585cb1d74`.
+- Worker image `floorplan3d-worker:latest`: local image ID
+  `sha256:71249f346866fe4bd512924e3134f85f58959952843203cd11c3f7a45fde90c7`.
+- Web image `floorplan3d-web:latest`: local image ID
+  `sha256:b51bf82beac42a248c972779b4d4bf52aa5bc49a27896eb084c525728e3fc2b1`.
+- Reused upstream `caddy:2.10.2-alpine`: image ID and recorded repo digest
+  `sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d`.
+  The locally built application images are identified by their local image
+  IDs; no separately verified remote registry manifest was used.
+- Checkpoint SHA-256:
+  `bd08440399f022326bbe4f88524bab97ac5bed4f5f03a84b011ecbf6cecab9ed`.
+  Runtime identity:
+  `bd08440399f022326bbe4f88524bab97ac5bed4f5f03a84b011ecbf6cecab9ed:stretch:4:cpu`.
+- Runtime settings: CPU, one worker, stretch preprocessing, four rotations,
+  `OMP_NUM_THREADS=2`, PyTorch threads `2`, `FP_DEADLINE=300` seconds and
+  `FP_TTL=86400` seconds. The API's `FP_MODEL_ID` now defaults to this exact
+  identity. A mismatch produced readiness 503; the matching identity produced
+  200. Live and ready probes both returned 200 with the expected identity.
+- The running jobs database reported `PRAGMA user_version=2`. The API and
+  worker ran as UID 10001, web as `node`. The worker alone mounted the
+  checkpoint read-only. The existing named jobs volume was retained.
+- Installed versions observed in the running images: Flask 3.1.2, Waitress
+  3.0.2, NumPy 2.2.6, Pillow 12.2.0, Shapely 2.1.2 and Trimesh 4.11.1;
+  worker Torch 2.10.0+cpu and torchvision 0.25.0+cpu; web Next 16.5.1,
+  React/react-dom 19.3.1 and Three 0.182.0. Frontend npm audit reported zero
+  vulnerabilities. No independent audit of all API/worker dependencies is
+  claimed.
+
+### Deployment and functional results
+
+Compose validation and builds of the existing API, worker and web services
+passed. The web/API/worker had no host-published ports. Caddy alone published
+80/TCP, 443/TCP and 443/UDP, all bound to `127.0.0.1`; this was local staging,
+not public ingress. The existing jobs and Caddy state volumes were retained.
+Caddy was recreated and the localhost leaf certificate hash remained
+unchanged. Certificate renewal was not tested. Free space reported for `/data`
+was about 996.5 GB; no configured resource limit or peak disk-use test was
+verified.
+
+The operator sample completed through the staging API. Upload took 2.219 s.
+Segmentation enqueue-to-review took 7.010 s; worker-recorded stage time was
+6.427 s and the polling-observed queue estimate was 0.56 s. Geometry
+enqueue-to-completion took 2.161 s; worker stage time was 1.546 s and the
+polling-observed queue estimate was 0.553 s. These are single-run
+observations; the job schema has no enqueue timestamp, so queue figures are
+estimates derived from polling, not exact queue measurements.
+
+The generated GLB was 35,064 bytes with SHA-256
+`665f2db72d53a706f8529730bfa04e49b37d0f52fe931f323ce8d61cd968484c`.
+The OBJ was 44,888 bytes with SHA-256
+`9311288240d6c1517df2d56aceb1859b935974a05a9c20daf675b57c4c10b1c2`.
+Both protected downloads matched their private artifact records by byte
+length and hash; both reimported with nonempty geometry and finite bounds.
+This exercised the real worker through the API, not the browser UI.
+
+### Browser, security and recovery
+
+The HTTPS staging page did not hydrate. The current Caddy response CSP has
+`script-src 'self'` while the Next page requires inline scripts; the browser
+reported React error #412 and the upload button remained disabled. This
+prevents the required trained-model browser review, visible edit, WebGL preview
+and browser download flow. The Caddy configuration is outside the permitted
+Phase 5 file scope and was not changed. The repository's synthetic browser
+smoke passed separately with a deterministic synthetic worker; on Windows the
+test harness used a runtime-only adapter for unsupported directory `fsync`.
+The unmodified smoke fails on Windows at `os.open(directory)`, so the adapted
+pass does not establish Linux directory durability or staging UI behavior.
+
+Only the local Caddy ingress exposed host ports, and the worker checkpoint
+mount was read-only and exclusive to that service. The real job's protected
+downloads succeeded. A wrong-identity readiness response was verified; a
+correct identity restored readiness. A proxy-chain audit of cross-job/expired
+denial, upload limits, per-client rate limiting, request-header handling and
+credential-free logs was not completed. No public hostname, public TLS chain
+or remote reachability test was available. An API recreation returned to
+readiness and an owner-authorized artifact GET returned 200; the follow-up
+hashing script stopped on an unsupported PowerShell/.NET hash API, so no
+post-recreation hash comparison is claimed.
+
+Worker recreation reached readiness in 33.65 s and reported no OOM. Sampled
+idle worker memory was about 810 MiB; peak memory including the supervisor and
+inference child was not measured. A worker crash during a live job, missing or
+wrong checkpoint, disk-full condition, database failure and stale-publication
+race were not injected. A full rollback rehearsal was not performed. The
+previous images were saved in a private local archive whose SHA-256 was
+`f3f6eea386d374ff227eccfa0d42e8daf50e9bd093d7194e91d553ce0c414b38`; image
+config/layer hashes were verified. This is not an immutable external recovery
+reference and may not survive local cleanup.
+
+Disposable backup/restore and cleanup drills passed, including synthetic age
+encryption/decryption with an ephemeral test recipient. No operator
+`FLOORPLAN_AGE_RECIPIENT`, approved separate backup destination or host
+schedule was configured. No live encrypted backup, separate-host restoration,
+backup retention decision or host-loss recovery is claimed. Backup pruning
+remains disabled. Alert delivery and ongoing host monitoring were not
+configured or verified.
+
+### Test results and remaining gates
+
+- Full Linux Python suite: 56 tests and 22 subtests passed. The separate
+  `tests/model_smoke.py` passed with its deliberately untrained loader fixture;
+  this does not establish trained-model quality.
+- Frontend: `npm ci`, `npm run test:assembly`, `npm run typecheck` and the
+  production build passed; npm audit reported zero vulnerabilities.
+- Synthetic browser smoke: passed with the Windows directory-`fsync` adapter
+  described above. The real trained-model browser workflow remains blocked by
+  CSP.
+- Checkpoint digest, strict loading and runtime inference passed in Phase 4.
+  No permissioned holdout, trusted training class-order release record or
+  acceptance thresholds were supplied; quality remains unscored.
+- Database schema v2, readiness, Compose configuration, named-volume
+  persistence across recreation and certificate-state persistence were
+  observed. Public ingress, certificate renewal, resource-limit behavior,
+  production controls and scheduled maintenance remain unverified.
+- Local staging only: production verification is **not performed**. Open
+  blockers include the CSP/UI defect, independent model-quality evidence,
+  approved backup recipient and destination, host scheduling/alerts, an
+  external immutable rollback reference, public hosting/domain/TLS review,
+  proxy-chain security checks and explicit production authorization.

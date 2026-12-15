@@ -6,6 +6,7 @@ services:
     environment:
       FP_TTL: ${FP_TTL:-86400}
       FP_DEADLINE: ${FP_DEADLINE:-300}
+      FP_MODEL_ID: ${FP_MODEL_ID:-bd08440399f022326bbe4f88524bab97ac5bed4f5f03a84b011ecbf6cecab9ed:stretch:4:cpu}
   caddy:
     image: caddy:2.10.2-alpine
     restart: unless-stopped
