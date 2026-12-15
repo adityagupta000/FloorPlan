@@ -296,7 +296,6 @@ def main():
                     "document.fullscreenElement && document.exitFullscreen()"
                 )
 
-                page.emulate_media(reduced_motion="reduce")
                 page.get_by_role("button", name="Start over").click()
                 page.get_by_label("Floor plan image").set_input_files(
                     dict(
@@ -314,6 +313,31 @@ def main():
                     "button", name="Confirm review and generate"
                 ).click()
                 reduced_reveal = page.locator('[aria-label="3D model preview"]')
+                reduced_reveal.wait_for(timeout=10000)
+                expect(reduced_reveal).to_have_attribute(
+                    "data-reveal-playing", "true", timeout=10000
+                )
+                page.get_by_role("button", name="Start over").click()
+                expect(
+                    page.get_by_role("button", name="Upload plan")
+                ).to_be_disabled()
+
+                page.get_by_label("Floor plan image").set_input_files(
+                    dict(
+                        name="reduced.jpeg",
+                        mimeType="image/jpeg",
+                        buffer=picture("JPEG").getvalue(),
+                    )
+                )
+                page.get_by_role("button", name="Upload plan").click()
+                page.get_by_role("button", name="Run segmentation").click()
+                page.get_by_role(
+                    "button", name="Confirm review and generate"
+                ).wait_for()
+                page.emulate_media(reduced_motion="reduce")
+                page.get_by_role(
+                    "button", name="Confirm review and generate"
+                ).click()
                 reduced_reveal.wait_for()
                 expect(reduced_reveal).to_have_attribute(
                     "data-reveal-playing", "false", timeout=5000
