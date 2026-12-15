@@ -71,6 +71,16 @@ export function assemblyFragmentColor(
   );
 }
 
+export function createAssemblyParticleMaterial() {
+  return new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    vertexColors: false,
+    transparent: true,
+    opacity: 1,
+    toneMapped: false,
+  });
+}
+
 export function selectAssemblyProfile({
   hardwareConcurrency = 8,
   deviceMemory = 8,
