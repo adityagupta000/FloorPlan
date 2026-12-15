@@ -236,6 +236,27 @@ def main():
                 expect(reveal).to_have_attribute(
                     "data-frame-p95-ms", re.compile(r"\d+(?:\.\d)?")
                 )
+                expect(reveal).to_have_attribute(
+                    "data-frame-quality-locked", "true", timeout=10000
+                )
+                particle_count = reveal.get_attribute("data-particle-count")
+                setup_ms = reveal.get_attribute("data-sampling-setup-ms")
+                median_ms = reveal.get_attribute("data-frame-median-ms")
+                p95_ms = reveal.get_attribute("data-frame-p95-ms")
+                longest_ms = reveal.get_attribute("data-frame-longest-ms")
+                profile = reveal.get_attribute("data-profile")
+                pixel_ratio = reveal.get_attribute("data-pixel-ratio")
+                quality_changes = (
+                    reveal.get_attribute("data-frame-quality-changes") or "0"
+                )
+                print(
+                    "ASSEMBLY_METRICS "
+                    f"profile={profile} particles={particle_count} "
+                    f"pixel_ratio={pixel_ratio} quality_changes={quality_changes} "
+                    f"setup_ms={setup_ms} "
+                    f"median_frame_ms={median_ms} p95_frame_ms={p95_ms} "
+                    f"longest_frame_ms={longest_ms}"
+                )
                 if reveal.get_attribute("data-reveal-playing") == "true":
                     page.get_by_role("button", name="Skip animation").click()
                     expect(reveal).to_have_attribute(
@@ -291,9 +312,12 @@ def main():
                 )
 
                 page.get_by_role("button", name="Fullscreen preview").click()
-                page.keyboard.press("Escape")
-                page.evaluate(
-                    "document.fullscreenElement && document.exitFullscreen()"
+                page.wait_for_function("() => document.fullscreenElement !== null")
+                page.get_by_role("button", name="Exit fullscreen").click()
+                page.wait_for_function("() => document.fullscreenElement === null")
+                page.wait_for_function(
+                    "() => { const viewer = document.querySelector('[aria-label=\"3D model preview\"]'); "
+                    "return viewer && viewer.clientHeight < 600; }"
                 )
 
                 page.get_by_role("button", name="Start over").click()

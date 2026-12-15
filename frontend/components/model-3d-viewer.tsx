@@ -6,13 +6,17 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { HostedOpening, Job, semanticPalette } from "@/lib/jobs";
 import {
-  ASSEMBLY_ROLE,
+  ASSEMBLY_SURFACE_FADE_SECONDS,
+  assemblyParticleVisibility,
   assemblyFragmentColor,
   assemblyRoleFromValue,
   AssemblyTargets,
-  assemblyProgress,
+  assemblySurfaceProgress,
   buildAssemblyTargets,
+  createAssemblyParticleMaterial,
+  createAssemblyPoseScratch,
   selectAssemblyProfile,
+  updateAssemblyParticlePose,
 } from "@/lib/assembly-reveal";
 
 type ViewMode = "perspective" | "top" | "front";
@@ -36,16 +40,12 @@ type AssemblyReveal = {
   duration: number;
   gltfScene: THREE.Group;
   matrix: THREE.Matrix4;
-  quaternion: THREE.Quaternion;
-  scale: THREE.Vector3;
-  position: THREE.Vector3;
-  euler: THREE.Euler;
-  axis: THREE.Vector3;
-  travelDirection: THREE.Vector3;
   solidMeshes: THREE.Mesh[];
   frameIntervals: Float32Array;
   frameIndex: number;
   qualityCount: number;
+  particleIndices: Uint32Array;
+  qualityChanges: number;
   qualityLocked: boolean;
   previousFrame: number;
   update: (now: number) => void;
@@ -60,14 +60,6 @@ function disposeObject(obj: THREE.Object3D) {
       for (const material of [object.material].flat()) material.dispose();
     }
   });
-}
-
-function roleForMesh(object: THREE.Mesh) {
-  const name = object.name.toLowerCase();
-  if (name.includes("window")) return ASSEMBLY_ROLE.window;
-  if (name.includes("door")) return ASSEMBLY_ROLE.door;
-  if (name.includes("floor")) return ASSEMBLY_ROLE.floor;
-  return ASSEMBLY_ROLE.wall;
 }
 
 function createIndicators(openings: HostedOpening[], job: Job, view: ViewMode) {
@@ -354,6 +346,20 @@ export function Model3DViewer({
     controls.touches.ONE = THREE.TOUCH.ROTATE;
     controls.touches.TWO = THREE.TOUCH.DOLLY_PAN;
     node.appendChild(renderer.domElement);
+    const fullscreenExitButton = document.createElement("button");
+    fullscreenExitButton.type = "button";
+    fullscreenExitButton.className = "viewer-fullscreen-exit";
+    fullscreenExitButton.textContent = "Exit fullscreen";
+    fullscreenExitButton.setAttribute("aria-label", "Exit fullscreen");
+    const exitFullscreen = () => {
+      if (document.fullscreenElement === node) {
+        void document
+          .exitFullscreen()
+          .catch(() => setError("Could not exit fullscreen"));
+      }
+    };
+    fullscreenExitButton.addEventListener("click", exitFullscreen);
+    node.appendChild(fullscreenExitButton);
 
     const runtime: Runtime = {
       renderer,
@@ -419,6 +425,7 @@ export function Model3DViewer({
           node.dataset.profile = profile.lightweight ? "lightweight" : "normal";
           node.dataset.fragmentBudget = String(profile.fragmentCount);
           node.dataset.pixelRatio = profile.pixelRatio.toFixed(2);
+          node.dataset.frameQualityLocked = "false";
           if (!targets.count || reducedMotion.matches) {
             gltf.scene.visible = true;
             runtime.indicators.visible = false;
@@ -441,23 +448,15 @@ export function Model3DViewer({
             for (const material of [object.material].flat()) {
               material.transparent = true;
               material.opacity = 0;
+              material.depthWrite = false;
             }
           });
+          node.dataset.visibleMeshCount = "0";
           runtime.indicators.visible = false;
 
-          const box = runtime.box;
-          const center = box.getCenter(new THREE.Vector3());
-          const size = box.getSize(new THREE.Vector3());
-          const radius = Math.max(size.length(), 0.001);
-          const cubeSize = THREE.MathUtils.clamp(radius * 0.012, 0.018, 0.09);
+          const cubeSize = targets.cubeSize;
           const geometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
-          const material = new THREE.MeshBasicMaterial({
-            color: 0xffffff,
-            vertexColors: true,
-            transparent: true,
-            opacity: 1,
-            toneMapped: false,
-          });
+          const material = createAssemblyParticleMaterial();
           const particles = new THREE.InstancedMesh(
             geometry,
             material,
@@ -478,28 +477,16 @@ export function Model3DViewer({
           scene.add(particles);
 
           const matrix = new THREE.Matrix4();
-          const quaternion = new THREE.Quaternion();
-          const scaleVector = new THREE.Vector3();
-          const position = new THREE.Vector3();
-          const euler = new THREE.Euler();
-          const axis = new THREE.Vector3();
-          const travelDirection = new THREE.Vector3();
-          const solidMeshes: THREE.Mesh[] = [];
-          const solidRoles: Array<
-            (typeof ASSEMBLY_ROLE)[keyof typeof ASSEMBLY_ROLE]
-          > = [];
-          const solidBounds: THREE.Box3[] = [];
-          gltf.scene.updateWorldMatrix(true, true);
-          gltf.scene.traverse((object) => {
-            if (!(object instanceof THREE.Mesh)) return;
-            solidMeshes.push(object);
-            solidRoles.push(roleForMesh(object));
-            solidBounds.push(new THREE.Box3().setFromObject(object));
-          });
-          const frameIntervals = new Float32Array(120);
-          const duration = 5.6;
+          const poseScratch = createAssemblyPoseScratch();
+          const solidMeshes = targets.sourceMeshes;
+          const surfaceProgressByMesh = new Float32Array(solidMeshes.length);
+          const particleIndices = new Uint32Array(targets.count);
+          for (let i = 0; i < targets.count; i++) particleIndices[i] = i;
+          const frameIntervals = new Float32Array(60);
+          const duration = targets.duration;
           let finished = false;
           let hiddenAt = 0;
+          let visibleMeshCount = 0;
 
           const finish = () => {
             if (finished) return;
@@ -511,6 +498,7 @@ export function Model3DViewer({
               for (const material of [object.material].flat()) {
                 material.transparent = false;
                 material.opacity = 1;
+                material.depthWrite = true;
               }
             });
             runtime.indicators.visible = true;
@@ -536,16 +524,12 @@ export function Model3DViewer({
             duration,
             gltfScene: gltf.scene,
             matrix,
-            quaternion,
-            scale: scaleVector,
-            position,
-            euler,
-            axis,
-            travelDirection,
             solidMeshes,
+            particleIndices,
             frameIntervals,
             frameIndex: 0,
             qualityCount: targets.count,
+            qualityChanges: 0,
             qualityLocked: false,
             previousFrame: performance.now(),
             update(now) {
@@ -564,7 +548,6 @@ export function Model3DViewer({
                 elapsed >= 0.75 &&
                 !reveal.qualityLocked
               ) {
-                reveal.frameIndex = reveal.frameIntervals.length;
                 for (let sortA = 1; sortA < 60; sortA++) {
                   const value = reveal.frameIntervals[sortA];
                   let sortB = sortA - 1;
@@ -594,198 +577,99 @@ export function Model3DViewer({
                 node.dataset.frameMedianMs = median.toFixed(1);
                 node.dataset.frameLongestMs = longest.toFixed(1);
                 node.dataset.frameP95Ms = p95.toFixed(1);
-                if (p95 > 28) {
-                  reveal.qualityCount = Math.max(
-                    profile.lightweight ? 400 : 600,
-                    Math.floor(reveal.qualityCount * 0.7),
-                  );
-                  reveal.qualityLocked = true;
+                const minimumCount = profile.lightweight ? 400 : 800;
+                const reducedCount = Math.max(
+                  minimumCount,
+                  Math.floor(reveal.qualityCount * 0.7),
+                );
+                if (
+                  p95 > 28 &&
+                  reducedCount < reveal.qualityCount &&
+                  reveal.qualityChanges < 3
+                ) {
+                  reveal.qualityCount = reducedCount;
+                  reveal.qualityChanges++;
+                  reveal.frameIndex = 0;
+                  reveal.previousFrame = now;
                   particles.count = reveal.qualityCount;
-                  node.dataset.particleCount = String(reveal.qualityCount);
-                  node.dataset.frameP95Ms = p95.toFixed(1);
-                }
-              }
-              for (let i = 0; i < targets.count; i++) {
-                const ti = i * 3;
-                const t = assemblyProgress(
-                  elapsed,
-                  targets.delays[i],
-                  targets.durations[i],
-                );
-                const role = targets.roles[i];
-                const roleStart =
-                  role === ASSEMBLY_ROLE.floor
-                    ? 0
-                    : role === ASSEMBLY_ROLE.wall
-                      ? 1.15
-                      : 2.2;
-                const roleActive = assemblyProgress(
-                  elapsed,
-                  roleStart,
-                  0.32,
-                );
-                let px: number;
-                let py: number;
-                let pz: number;
-                if (t < 0.58) {
-                  const roll = t / 0.58;
-                  const inverse = 1 - roll;
-                  const controlX = targets.controls[ti];
-                  const controlZ = targets.controls[ti + 2];
-                  px =
-                    inverse * inverse * targets.starts[ti] +
-                    2 * inverse * roll * controlX +
-                    roll * roll * targets.targets[ti];
-                  pz =
-                    inverse * inverse * targets.starts[ti + 2] +
-                    2 * inverse * roll * controlZ +
-                    roll * roll * targets.targets[ti + 2];
-
-                  travelDirection.set(
-                    targets.targets[ti] - targets.starts[ti],
-                    0,
-                    targets.targets[ti + 2] - targets.starts[ti + 2],
-                  );
-                  if (travelDirection.lengthSq() > 1e-8)
-                    travelDirection.normalize();
-                  axis.set(-travelDirection.z, 0, travelDirection.x).normalize();
-                  const distance =
-                    Math.sqrt(
-                      Math.pow(
-                        targets.targets[ti] - targets.starts[ti],
-                        2,
-                      ) +
-                        Math.pow(
-                          targets.targets[ti + 2] -
-                            targets.starts[ti + 2],
-                          2,
-                        ),
+                  for (let slot = 0; slot < reveal.qualityCount; slot++) {
+                    const targetIndex = Math.floor(
+                      ((slot + 0.5) * targets.count) / reveal.qualityCount,
                     );
-                  quaternion.setFromAxisAngle(
-                    axis,
-                    (distance / Math.max(targets.cubeSize, 0.018)) *
-                      roll,
-                  );
-                  scaleVector.setScalar(
-                    i < reveal.qualityCount && roleActive > 0
-                      ? targets.sizes[i]
-                      : 0.001,
-                  );
-                  position.set(
-                    px,
-                    targets.groundY +
-                      Math.sin(Math.PI * roll) * targets.cubeSize * 0.7,
-                    pz,
-                  );
-                  matrix.compose(position, quaternion, scaleVector);
-                  const supportY =
-                    targets.cubeSize *
-                    0.5 *
-                    (Math.abs(matrix.elements[4]) +
-                      Math.abs(matrix.elements[5]) +
-                      Math.abs(matrix.elements[6]));
-                  py = targets.groundY + supportY;
-                  position.set(px, py, pz);
-                } else {
-                  const climb = (t - 0.58) / 0.42;
-                  const steps = Math.max(
-                    1,
-                    targets.climbSteps[i],
-                  );
-                  const stepPosition = climb * steps;
-                  const stepIndex = Math.floor(stepPosition);
-                  const stepFraction = stepPosition - stepIndex;
-                  const supportHeight =
-                    targets.groundY +
-                    targets.cubeSize * 0.5 +
-                    stepIndex * targets.cubeSize;
-                  const targetHeight = targets.targets[ti + 1];
-                  py = THREE.MathUtils.clamp(
-                    THREE.MathUtils.lerp(
-                      supportHeight,
-                      Math.min(
-                        targetHeight,
-                        supportHeight + targets.cubeSize,
+                    reveal.particleIndices[slot] = targetIndex;
+                    particles.setColorAt(
+                      slot,
+                      assemblyFragmentColor(
+                        assemblyRoleFromValue(targets.roles[targetIndex]),
                       ),
-                      stepFraction,
-                    ),
-                    targets.groundY + targets.cubeSize * 0.5,
-                    targetHeight,
+                    );
+                  }
+                  particles.instanceColor!.needsUpdate = true;
+                  node.dataset.particleCount = String(reveal.qualityCount);
+                  node.dataset.frameQualityChanges = String(
+                    reveal.qualityChanges,
                   );
-                  py +=
-                    Math.sin(Math.PI * stepFraction) *
-                    targets.cubeSize *
-                    0.12;
-                  px = targets.targets[ti];
-                  pz = targets.targets[ti + 2];
-                  position.set(px, py, pz);
-                  euler.set(
-                    Math.sin(Math.PI * stepFraction) * 0.32,
-                    targets.spins[i] * 0.12,
-                    -Math.sin(Math.PI * stepFraction) * 0.32,
-                  );
-                  quaternion.setFromEuler(euler);
+                } else {
+                  reveal.qualityLocked = true;
+                  node.dataset.frameQualityLocked = "true";
+                  if (p95 > 33.3 && reveal.qualityCount <= minimumCount) {
+                    node.dataset.frameQualityFallback = "finished-model";
+                    finish();
+                    return;
+                  }
                 }
-                const finalScale =
-                elapsed > 4.65
-                    ? THREE.MathUtils.clamp(
-                      targets.sizes[i] * (1 - (elapsed - 4.65) / 0.95),
-                        0.08,
-                        targets.sizes[i],
-                      )
-                    : targets.sizes[i];
-                scaleVector.setScalar(
-                  i < reveal.qualityCount && roleActive > 0
-                    ? finalScale
-                    : 0.001,
-                );
-                matrix.compose(position, quaternion, scaleVector);
-                particles.setMatrixAt(i, matrix);
               }
-              particles.instanceMatrix.needsUpdate = true;
-
-              for (let j = 0; j < reveal.solidMeshes.length; j++) {
-                const mesh = reveal.solidMeshes[j];
-                const role = solidRoles[j];
-                const bounds = solidBounds[j];
-                const normalizedHeight =
-                  runtime.box.max.y > runtime.box.min.y
-                    ? THREE.MathUtils.clamp(
-                        (bounds.max.y - runtime.box.min.y) /
-                          (runtime.box.max.y - runtime.box.min.y),
-                        0,
-                        1,
-                      )
-                    : 0;
-                const start =
-                  role === ASSEMBLY_ROLE.floor
-                    ? 0.45
-                    : role === ASSEMBLY_ROLE.door ||
-                        role === ASSEMBLY_ROLE.window
-                      ? 2.15 + normalizedHeight * 1.05
-                      : 1.15 + normalizedHeight * 2.35;
-                const surfaceProgress = assemblyProgress(
+              for (let j = 0; j < solidMeshes.length; j++) {
+                const mesh = solidMeshes[j];
+                const surfaceProgress = assemblySurfaceProgress(
                   elapsed,
-                  start,
-                  role === ASSEMBLY_ROLE.floor ? 0.82 : 0.72,
+                  targets.meshSettleTimes[j],
                 );
-                mesh.visible = surfaceProgress > 0.01;
-                if (mesh.visible) {
+                surfaceProgressByMesh[j] = surfaceProgress;
+                const shouldBeVisible = surfaceProgress > 0;
+                if (mesh.visible !== shouldBeVisible) {
+                  mesh.visible = shouldBeVisible;
+                  visibleMeshCount += shouldBeVisible ? 1 : -1;
+                  node.dataset.visibleMeshCount = String(visibleMeshCount);
+                }
+                if (shouldBeVisible) {
                   for (const meshMaterial of [mesh.material].flat()) {
                     meshMaterial.transparent = true;
+                    meshMaterial.depthWrite = false;
                     meshMaterial.opacity = surfaceProgress;
                   }
                 }
               }
+
+              for (let slot = 0; slot < reveal.qualityCount; slot++) {
+                const i = reveal.particleIndices[slot];
+                const sourceIndex = targets.meshIndices[i];
+                const visibilityProgress = assemblyParticleVisibility(
+                  elapsed,
+                  targets.delays[i],
+                  surfaceProgressByMesh[sourceIndex],
+                );
+                updateAssemblyParticlePose(
+                  targets,
+                  i,
+                  elapsed,
+                  visibilityProgress,
+                  poseScratch,
+                );
+                matrix.compose(
+                  poseScratch.position,
+                  poseScratch.quaternion,
+                  poseScratch.scale,
+                );
+                particles.setMatrixAt(slot, matrix);
+              }
+              particles.instanceMatrix.needsUpdate = true;
+
               for (const indicator of runtime.indicators.children) {
                 indicator.visible =
-                  elapsed >= 4.8 || indicator.position.y <= runtime.box.max.y;
+                  elapsed >= duration - ASSEMBLY_SURFACE_FADE_SECONDS ||
+                  indicator.position.y <= runtime.box.max.y;
               }
-              material.opacity = THREE.MathUtils.clamp(
-                1 - (elapsed - 4.65) / 0.95,
-                0,
-                1,
-              );
               if (elapsed >= duration) finish();
             },
             finish,
@@ -930,6 +814,8 @@ export function Model3DViewer({
       renderer.dispose();
       renderer.domElement.removeEventListener("keydown", keydown);
       renderer.domElement.remove();
+      fullscreenExitButton.removeEventListener("click", exitFullscreen);
+      fullscreenExitButton.remove();
       if (runtimeRef.current === runtime) runtimeRef.current = null;
     };
   }, [identity, url]);
@@ -1006,11 +892,18 @@ export function Model3DViewer({
         <button
           type="button"
           className="secondary"
-          onClick={() =>
-            host.current
-              ?.requestFullscreen()
-              .catch(() => setError("Fullscreen unavailable"))
-          }
+          onClick={() => {
+            const viewer = host.current;
+            if (document.fullscreenElement === viewer) {
+              void document
+                .exitFullscreen()
+                .catch(() => setError("Could not exit fullscreen"));
+            } else {
+              void viewer
+                ?.requestFullscreen()
+                .catch(() => setError("Fullscreen unavailable"));
+            }
+          }}
         >
           Fullscreen preview
         </button>

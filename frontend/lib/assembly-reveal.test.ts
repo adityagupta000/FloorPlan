@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
 import {
+  ASSEMBLY_PARTICLE_FADE_IN_SECONDS,
   ASSEMBLY_ROLE,
+  ASSEMBLY_SURFACE_FADE_SECONDS,
+  assemblyParticleVisibility,
   assemblyFragmentColor,
   assemblyRoleFromValue,
   assemblyProgress,
+  assemblySurfaceProgress,
   buildAssemblyTargets,
+  createAssemblyParticleMaterial,
+  createAssemblyPoseScratch,
   selectAssemblyProfile,
+  updateAssemblyParticlePose,
 } from "./assembly-reveal";
 
 test("samples nested nonuniformly scaled meshes in world space", () => {
@@ -34,31 +41,47 @@ test("samples nested nonuniformly scaled meshes in world space", () => {
   root.add(nested);
 
   const targets = buildAssemblyTargets(root, 2500, 123456);
-  assert.equal(targets.count, 600);
-  assert.equal(targets.targets.length, 600 * 3);
-  assert.equal(targets.colors.length, 600 * 3);
+  assert.equal(targets.count, 2500);
+  assert.equal(targets.targets.length, 2500 * 3);
+  assert.equal(targets.meshIndices.length, targets.count);
+  assert.equal(targets.meshSettleTimes.length, targets.sourceMeshes.length);
   assert.ok(targets.targets.every((value) => Number.isFinite(value)));
   assert.ok(targets.starts.every((value) => Number.isFinite(value)));
   assert.ok(targets.controls.every((value) => Number.isFinite(value)));
+  assert.ok(targets.rollAxes.every((value) => Number.isFinite(value)));
+  assert.ok(targets.rollAngles.every((value) => Number.isFinite(value)));
   assert.ok(targets.groundY < 1);
   assert.ok(targets.cubeSize > 0);
-  for (let i = 0; i < targets.count; i++) {
-    assert.ok(
-      Math.abs(
-        targets.starts[i * 3 + 1] -
-          (targets.groundY + targets.cubeSize * 0.5),
-      ) < 1e-6,
-    );
-  }
-
+  const expectedMeshSettleTimes = new Float32Array(targets.sourceMeshes.length);
   let windowSamples = 0;
   for (let i = 0; i < targets.count; i++) {
-    const r = targets.colors[i * 3];
-    const g = targets.colors[i * 3 + 1];
-    const b = targets.colors[i * 3 + 2];
-    if (r < 0.15 && g > 0.5 && b > 0.7) windowSamples++;
+    const offset = i * 3;
+    const startHeight =
+      targets.starts[offset + 1] -
+      (targets.groundY + targets.cubeSize * targets.sizes[i] * 0.5);
+    assert.ok(
+      startHeight >= targets.cubeSize * 0.5 &&
+        startHeight <= targets.cubeSize * 4,
+    );
+    if (targets.roles[i] === ASSEMBLY_ROLE.window) windowSamples++;
+    const meshIndex = targets.meshIndices[i];
+    expectedMeshSettleTimes[meshIndex] = Math.max(
+      expectedMeshSettleTimes[meshIndex],
+      targets.delays[i] + targets.durations[i],
+    );
   }
   assert.ok(windowSamples >= 10);
+  for (let i = 0; i < expectedMeshSettleTimes.length; i++) {
+    assert.ok(
+      targets.meshSettleTimes[i] + 1e-5 >= expectedMeshSettleTimes[i],
+      `source mesh ${i} settles before its last particle`,
+    );
+    assert.equal(targets.sourceMeshes[i].name, i === 0 ? "floor" : "window");
+  }
+  assert.ok(
+    targets.duration + 1e-5 >=
+      Math.max(...expectedMeshSettleTimes) + ASSEMBLY_SURFACE_FADE_SECONDS,
+  );
 });
 
 test("uses a floor-first role-aware timeline and caps fragments", () => {
@@ -107,7 +130,7 @@ test("uses a floor-first role-aware timeline and caps fragments", () => {
   );
   assert.ok(targets.delays.every((delay) => delay >= 0));
   assert.ok(targets.durations.every((duration) => duration > 0));
-  assert.equal(targets.count, 600);
+  assert.equal(targets.count, 2500);
   for (let i = 0; i < targets.count; i++) {
     const role = targets.roles[i];
     const startX = targets.starts[i * 3];
@@ -145,12 +168,12 @@ test("selects conservative normal and lightweight profiles", () => {
   });
 
   assert.deepEqual(normal, {
-    fragmentCount: 600,
+    fragmentCount: 1800,
     pixelRatio: 1,
     lightweight: false,
   });
   assert.deepEqual(lightweight, {
-    fragmentCount: 400,
+    fragmentCount: 750,
     pixelRatio: 1,
     lightweight: true,
   });
@@ -162,10 +185,160 @@ test("uses elapsed-time smoothing independent of frame rate", () => {
   assert.equal(assemblyProgress(4, 1, 2), 1);
 });
 
+test("fades particles in when they start and reveals source meshes after settling", () => {
+  const delay = 1;
+  const settleTime = 3;
+
+  assert.equal(assemblyParticleVisibility(delay, delay, 0), 0);
+  assert.equal(
+    assemblyParticleVisibility(
+      delay + ASSEMBLY_PARTICLE_FADE_IN_SECONDS,
+      delay,
+      0,
+    ),
+    1,
+  );
+  assert.equal(assemblySurfaceProgress(settleTime, settleTime), 0);
+  assert.ok(
+    Math.abs(
+      assemblySurfaceProgress(
+        settleTime + ASSEMBLY_SURFACE_FADE_SECONDS / 2,
+        settleTime,
+      ) - 0.5,
+    ) < 1e-12,
+  );
+  assert.ok(
+    Math.abs(
+      assemblyParticleVisibility(
+        settleTime + ASSEMBLY_SURFACE_FADE_SECONDS / 2,
+        delay,
+        0.5,
+      ) - 0.5,
+    ) < 1e-12,
+  );
+  assert.equal(
+    assemblyParticleVisibility(
+      settleTime + ASSEMBLY_SURFACE_FADE_SECONDS,
+      delay,
+      1,
+    ),
+    0,
+  );
+});
+
+test("keeps the rolling-to-climb trajectory continuous at 240 Hz", (context) => {
+  const root = new THREE.Group();
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(4, 0.1, 3));
+  floor.name = "floor";
+  const wall = new THREE.Mesh(new THREE.BoxGeometry(4, 2.4, 0.12));
+  wall.name = "wall";
+  wall.position.y = 1.25;
+  root.add(floor, wall);
+
+  const targets = buildAssemblyTargets(root, 2500, 24680);
+  const indices = Array.from({ length: targets.count }, (_, index) => index)
+    .filter((index) => targets.roles[index] === ASSEMBLY_ROLE.wall)
+    .filter((_, index) => index % 20 === 0);
+  const scratch = createAssemblyPoseScratch();
+  const previous = indices.map(() => ({
+    position: new THREE.Vector3(),
+    quaternion: new THREE.Quaternion(),
+    initialized: false,
+  }));
+  let maximumPositionStep = 0;
+  let maximumRotationStep = 0;
+  let maximumPositionContext = "";
+
+  for (let frame = 0; frame <= targets.duration * 240; frame++) {
+    const elapsed = frame / 240;
+    for (let selected = 0; selected < indices.length; selected++) {
+      const index = indices[selected];
+      updateAssemblyParticlePose(
+        targets,
+        index,
+        elapsed,
+        1,
+        scratch,
+      );
+      const previousPose = previous[selected];
+      if (previousPose.initialized) {
+        const positionStep =
+          previousPose.position.distanceTo(scratch.position) / targets.cubeSize;
+        if (positionStep > maximumPositionStep) {
+          maximumPositionStep = positionStep;
+          maximumPositionContext = `frame=${frame}, particle=${index}, progress=${assemblyProgress(
+            elapsed,
+            targets.delays[index],
+            targets.durations[index],
+          )}`;
+        }
+        maximumRotationStep = Math.max(
+          maximumRotationStep,
+          previousPose.quaternion.angleTo(scratch.quaternion),
+        );
+      } else {
+        previousPose.initialized = true;
+      }
+      previousPose.position.copy(scratch.position);
+      previousPose.quaternion.copy(scratch.quaternion);
+    }
+  }
+
+  assert.ok(
+    maximumPositionStep < 0.1,
+    `position step was ${maximumPositionStep}; ${maximumPositionContext}`,
+  );
+  assert.ok(maximumRotationStep < 0.04, `rotation step was ${maximumRotationStep}`);
+  context.diagnostic(
+    `max per-frame displacement=${maximumPositionStep.toFixed(3)} cube edges; ` +
+      `max angular step=${maximumRotationStep.toFixed(4)} rad`,
+  );
+
+  for (const index of indices) {
+    updateAssemblyParticlePose(
+      targets,
+      index,
+      targets.delays[index] + targets.durations[index],
+      1,
+      scratch,
+    );
+    assert.ok(
+      scratch.position.distanceTo(
+        new THREE.Vector3(
+          targets.targets[index * 3],
+          targets.targets[index * 3 + 1],
+          targets.targets[index * 3 + 2],
+        ),
+      ) < 1e-6,
+    );
+    assert.ok(scratch.quaternion.angleTo(new THREE.Quaternion()) < 1e-6);
+  }
+});
+
 test("uses the canonical semantic palette for fragment roles", () => {
   assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.wall).getHexString(), "b8c0cc");
   assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.door).getHexString(), "c76b43");
   assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.window).getHexString(), "38bdf8");
   assert.equal(assemblyFragmentColor(ASSEMBLY_ROLE.floor).getHexString(), "e5d3b3");
   assert.throws(() => assemblyRoleFromValue(99), RangeError);
+});
+
+test("uses instance colors without requiring missing vertex colors", () => {
+  const material = createAssemblyParticleMaterial();
+  const mesh = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    material,
+    1,
+  );
+  mesh.setColorAt(0, assemblyFragmentColor(ASSEMBLY_ROLE.door));
+
+  assert.equal(material.vertexColors, false);
+  assert.ok(
+    Math.abs(
+      (mesh.instanceColor?.getX(0) ?? 0) -
+        assemblyFragmentColor(ASSEMBLY_ROLE.door).r,
+    ) < 1e-6,
+  );
+  material.dispose();
+  mesh.geometry.dispose();
 });

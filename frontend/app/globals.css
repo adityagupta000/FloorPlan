@@ -566,6 +566,7 @@
 }
 
 .model-viewer {
+  position: relative;
   width: 100%;
   height: clamp(22rem, 65vh, 44rem);
   max-width: 100%;
@@ -581,6 +582,18 @@
   height: 100vh;
   max-width: none;
   border-radius: 0;
+}
+
+.viewer-fullscreen-exit {
+  display: none;
+}
+
+.model-viewer:fullscreen .viewer-fullscreen-exit {
+  position: absolute;
+  top: 0.75rem;
+  right: 0.75rem;
+  z-index: 1;
+  display: inline-flex;
 }
 
 .model-viewer canvas {
