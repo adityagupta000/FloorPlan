@@ -7,6 +7,8 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { HostedOpening, Job, semanticPalette } from "@/lib/jobs";
 import {
   ASSEMBLY_ROLE,
+  assemblyFragmentColor,
+  assemblyRoleFromValue,
   AssemblyTargets,
   assemblyProgress,
   buildAssemblyTargets,
@@ -449,13 +451,12 @@ export function Model3DViewer({
           const radius = Math.max(size.length(), 0.001);
           const cubeSize = THREE.MathUtils.clamp(radius * 0.012, 0.018, 0.09);
           const geometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
-          const material = new THREE.MeshStandardMaterial({
+          const material = new THREE.MeshBasicMaterial({
             color: 0xffffff,
-            roughness: 0.72,
-            metalness: 0,
             vertexColors: true,
             transparent: true,
             opacity: 1,
+            toneMapped: false,
           });
           const particles = new THREE.InstancedMesh(
             geometry,
@@ -467,14 +468,10 @@ export function Model3DViewer({
           particles.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
           particles.frustumCulled = false;
           for (let i = 0; i < targets.count; i++) {
-            const ti = i * 3;
+            const role = targets.roles[i];
             particles.setColorAt(
               i,
-              new THREE.Color(
-                targets.colors[ti],
-                targets.colors[ti + 1],
-                targets.colors[ti + 2],
-              ),
+              assemblyFragmentColor(assemblyRoleFromValue(role)),
             );
           }
           particles.instanceColor!.needsUpdate = true;
@@ -488,7 +485,9 @@ export function Model3DViewer({
           const axis = new THREE.Vector3();
           const travelDirection = new THREE.Vector3();
           const solidMeshes: THREE.Mesh[] = [];
-          const solidRoles: number[] = [];
+          const solidRoles: Array<
+            (typeof ASSEMBLY_ROLE)[keyof typeof ASSEMBLY_ROLE]
+          > = [];
           const solidBounds: THREE.Box3[] = [];
           gltf.scene.updateWorldMatrix(true, true);
           gltf.scene.traverse((object) => {
@@ -630,17 +629,17 @@ export function Model3DViewer({
                 let pz: number;
                 if (t < 0.58) {
                   const roll = t / 0.58;
-                  px = THREE.MathUtils.lerp(
-                    targets.starts[ti],
-                    targets.targets[ti],
-                    roll,
-                  );
+                  const inverse = 1 - roll;
+                  const controlX = targets.controls[ti];
+                  const controlZ = targets.controls[ti + 2];
+                  px =
+                    inverse * inverse * targets.starts[ti] +
+                    2 * inverse * roll * controlX +
+                    roll * roll * targets.targets[ti];
                   pz =
-                    THREE.MathUtils.lerp(
-                      targets.starts[ti + 2],
-                      targets.targets[ti + 2],
-                      roll,
-                    );
+                    inverse * inverse * targets.starts[ti + 2] +
+                    2 * inverse * roll * controlZ +
+                    roll * roll * targets.targets[ti + 2];
 
                   travelDirection.set(
                     targets.targets[ti] - targets.starts[ti],
@@ -672,7 +671,12 @@ export function Model3DViewer({
                       ? targets.sizes[i]
                       : 0.001,
                   );
-                  position.set(px, targets.groundY, pz);
+                  position.set(
+                    px,
+                    targets.groundY +
+                      Math.sin(Math.PI * roll) * targets.cubeSize * 0.7,
+                    pz,
+                  );
                   matrix.compose(position, quaternion, scaleVector);
                   const supportY =
                     targets.cubeSize *
