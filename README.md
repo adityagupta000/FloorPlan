@@ -50,6 +50,49 @@ Open http://localhost:3000 and check http://localhost:3000/api/v1/health/ready. 
 
 Protect the host disk with supported full-disk or volume encryption, encrypt backups, and keep recovery-key custody separate from ordinary server credentials. Restore backups only with the matching trusted checkpoint and code/configuration. There is no bundled model, download, fallback weight or public model route.
 
+## Local staging ingress
+
+For approved loopback staging only, Compose provides Caddy on `127.0.0.1:80`
+and `127.0.0.1:443`. Caddy terminates HTTPS for `https://localhost`, redirects
+HTTP to HTTPS, uses its internal certificate authority and persists certificates
+and Caddy configuration in `caddy_data` and `caddy_config`.
+
+```sh
+export FP_CHECKPOINT=/private/models/best_model.pth
+export FP_CHECKPOINT_SHA256="REPLACE_WITH_TRUSTED_SHA256"
+docker compose up -d --build
+```
+
+Then verify:
+
+```sh
+curl -kI http://localhost/
+curl -kI https://localhost/api/v1/health/ready
+```
+
+The public-facing path is Caddy -> Next.js `web:3000` -> Flask `api:5000`. The
+Next.js build preserves the `/api/v1/:path*` rewrite to the private API. Caddy
+publishes only loopback ports 80/443 and the web host port is removed. API,
+worker, SQLite, the jobs volume and Docker management stay outside public
+network exposure.
+
+Caddy replaces incoming `X-FP-Client-ID` and derives a client ID from the
+socket peer for the local request chain. Flask accepts that header only when
+the direct peer is the private `web` service. Direct/local requests continue
+to use `127.0.0.1` or the socket peer.
+
+Stock Caddy has no general per-client job/quota limiter in this configuration.
+No public rate-limiter module or additional service is enabled. Public release
+is blocked until a real staging/production hostname and an approved upstream
+host, load-balancer or edge rate limiter are supplied. Until then, do not
+publish ports beyond loopback and do not place this configuration on the public
+internet.
+
+The application upload limit remains 16 MiB, Flask and Waitress retain their
+existing body limits, Next.js buffers 17 MiB, and Caddy limits request bodies
+to 17 MiB. Command JSON remains limited to 8 KiB. Job bearer tokens remain
+job-scoped and private responses use `no-store`.
+
 ## Native development
 
 Use Python 3.12 and Node 24. From the extracted root, activate an isolated virtual environment. Install CPU Torch first to avoid pulling GPU wheels.
