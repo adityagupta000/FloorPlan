@@ -143,4 +143,69 @@ python -m backend.maintenance restore --backup /private/new-backup --destination
 
 Use the intended FP_ROOT and service account. Backup/restore work on new private directories. They copy a consistent snapshot of committed, unexpired jobs, omit orphaned files, and fail previously running attempts. Restore trusted code/config and matching model independently. A backup can block writers; drain for large volumes. Switch volumes only after verification and approval. For approved expired-data deletion use `python -m backend.maintenance cleanup --apply`. There is no scheduled cleanup. Do not store backups in the same failure domain as the service if retention is promised.
 
+## Private snapshots, encrypted backups and cleanup
+
+Backups use the existing `floorplan3d` Compose project and `floorplan3d_jobs`
+named volume. A one-off maintenance container uses the existing
+`floorplan3d-api` image and UID `10001`. Confirm `/data/jobs.sqlite` exists
+before running maintenance:
+
+```sh
+docker run --rm \
+  --user 10001:10001 \
+  --mount type=volume,source=floorplan3d_jobs,target=/data \
+  -e FP_ROOT=/data \
+  floorplan3d-api \
+  sh -c 'test -f /data/jobs.sqlite'
+```
+
+The backup script accepts an operator-provided age recipient and destination:
+
+```sh
+export FLOORPLAN_AGE_RECIPIENT='age1...'
+export FLOORPLAN_BACKUP_DESTINATION=/var/backups/floorplan3d/phase3
+sudo -E /opt/floorplan3d/ops/backup.sh
+```
+
+Install `age` and `flock` on the maintenance host. The script uses umask `077`,
+private staging outside the jobs volume, a host lock shared with cleanup,
+and atomic publication of `<destination>.age`. It removes plaintext staging
+on success, failure and catchable interruption. The lock-backed next run
+removes leftover owned staging directories from hard termination.
+
+Keep the age private identity on an authorized separate recovery host, never
+in production. Decrypt and restore only with:
+
+```sh
+mkdir -m 700 /private/recovery
+age --decrypt --output /private/recovery/snapshot.tar.gz backup.age
+tar -C /private/recovery -xzf /private/recovery/snapshot.tar.gz
+export FP_ROOT=/private/recovery/snapshot
+python -m backend.maintenance verify
+python -m backend.maintenance restore \
+  --backup /private/recovery/snapshot \
+  --destination /private/recovery/restored-volume
+FP_ROOT=/private/recovery/restored-volume python -m backend.maintenance verify
+```
+
+The restore destination must not exist. Verify artifact hashes, foreign keys,
+saved settings, mask revision, bearer ownership and expiry on the disposable
+copy before considering host-loss recovery successful.
+
+Inspect or dry-run cleanup before applying:
+
+```sh
+python -m backend.maintenance inspect
+python -m backend.maintenance cleanup
+sudo /opt/floorplan3d/ops/cleanup.sh
+sudo /opt/floorplan3d/ops/cleanup.sh --apply
+```
+
+Use a host cron entry or systemd timer that invokes `cleanup.sh`. The existing
+24-hour job TTL remains unchanged. Cleanup selects at most 50 expired jobs
+whose attempt is NULL, preserves active attempts and valid jobs, and logs only
+counts/status. Private job IDs and bearer tokens are never logged. Backup
+pruning is intentionally disabled; configure retention independently and only
+after a retention policy is approved.
+
 Read [ops/STATUS.md](ops/STATUS.md) for verified behavior, design defaults, known limits and remaining signoff. The original six-phase specification is in [docs/README.md](docs/README.md).

@@ -1,5 +1,19 @@
 # Implementation and qualification handoff
 
+## Phase 3 persistence status
+
+The maintenance snapshot preserves the source SQLite `PRAGMA user_version`,
+uses one expiry cutoff for artifact and job filtering, enables foreign-key
+checks on the target, and restores running attempts to `failed/interrupted`.
+Use the host scripts for encrypted snapshots and cleanup:
+
+- `ops/backup.sh` requires `age`, `flock`, an operator age recipient and a
+  private destination directory.
+- `ops/cleanup.sh` is dry-run by default and removes at most 50 eligible
+  expired jobs only with `--apply`.
+- Both scripts serialize through `/var/lock/floorplan3d-maintenance.lock`.
+- Backup pruning is disabled; retention is an independent approval decision.
+
 The December source export contained 32 files. Its SHA-256 is 67b0abb810864a93eaac290d884edc540b05a92600d57b038886935ac008dbb7. It included no remote Git history, frontend manifest, weights, split files, or evaluation artifacts. The root is a reconstructed standalone project. The original proposed specification is in docs/. The implementation and operating instructions in the root README and this file describe the delivered behavior.
 
 | Phase                  | Delivered                                                                                                                                                                                                                                               | Remaining qualification                                                                                                                                                                                                                    |
