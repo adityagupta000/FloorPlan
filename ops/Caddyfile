@@ -1,0 +1,26 @@
+{
+	auto_https disable_redirects
+}
+
+http://localhost {
+	redir https://localhost{uri} permanent
+}
+
+https://localhost {
+	tls internal
+	request_body {
+		max_size 17MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src 'none'; frame-ancestors 'none'"
+		-Server
+	}
+	reverse_proxy web:3000 {
+		header_up -X-FP-Client-ID
+		header_up X-FP-Client-ID {http.request.remote.host}
+	}
+}
