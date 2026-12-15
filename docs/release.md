@@ -25,3 +25,30 @@
 | Cutover/rollback           | Verified external client/OBJ migration, secure rollback rehearsal, explicit migration/deploy/cleanup decisions, release manifest and owner signoff. Production canary checks read/write/isolation/preview/telemetry after authorized cutover.                                                                                                                    | Release approver      |
 
 For a gate record: gate · implemented evidence · tested evidence · staging evidence · production evidence · outcome · owner · outstanding action. Initially every gate is pending. Require evidence in the first three columns and resolved launch decisions for go/no-go. Production verification follows authorized deployment. For destructive or disruptive drills link staging evidence plus safe production observation of real config/health; never manufacture production fault evidence. Track any unverified production behavior explicitly. A material model, transformation, geometry, runtime or hosting change reopens the affected gates.
+
+## Phase 4 real checkpoint evidence
+
+Checkpoint:
+`bd08440399f022326bbe4f88524bab97ac5bed4f5f03a84b011ecbf6cecab9ed:stretch:4:cpu`.
+Strict hash and state loading passed; five repeated private-plan predictions
+produced median `5.887264 s`, mean `5.952164 s`, minimum `5.682688 s`,
+and maximum `6.316057 s` on the latest run. First prediction was `6.316057 s`.
+Predictor load plus built-in warm-up was `34.360574 s`.
+
+Cold HTTPS readiness was `25.422 s`. The real staged job produced upload
+`2.338 s`, upload-to-review `8.697 s`, and geometry `4.107 s`. Worker logs
+showed segment publication `5.581 s` and geometry publication `1.138 s`;
+approximate queue waits were `0.321 s` and `0.357 s`. `FP_DEADLINE=300`,
+`OMP_NUM_THREADS=2`, stretch, four rotations and CPU remained effective.
+
+Host: HP Pavilion 15, i5-1340P, 16 logical processors, `15.65 GiB` RAM,
+WSL2 Linux. Docker reported worker memory `782.5 MiB`, 7 PIDs and `0.66%`
+CPU at the sampled idle post-load state. API memory was `63.77 MiB`; web
+memory was `122.6 MiB`. The jobs volume was `1.7 MiB` and retained
+source/mask/preview/GLB/OBJ files for the measured job.
+
+Holdout quality is blocked. No permissioned manifest or aligned canonical
+source-space class-ID masks were supplied. No acceptance threshold or
+quality score is claimed. Training class order, preprocessing/TTA release
+metadata and independent target-host queue/peak-memory repetitions remain
+missing.
