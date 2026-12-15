@@ -6,13 +6,12 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { HostedOpening, Job, semanticPalette } from "@/lib/jobs";
 import {
-  ASSEMBLY_ROLE,
-  ASSEMBLY_DURATION_SECONDS,
-  ASSEMBLY_FADE_START_SECONDS,
+  ASSEMBLY_SURFACE_FADE_SECONDS,
+  assemblyParticleVisibility,
   assemblyFragmentColor,
   assemblyRoleFromValue,
   AssemblyTargets,
-  assemblyProgress,
+  assemblySurfaceProgress,
   buildAssemblyTargets,
   createAssemblyParticleMaterial,
   createAssemblyPoseScratch,
@@ -45,6 +44,7 @@ type AssemblyReveal = {
   frameIntervals: Float32Array;
   frameIndex: number;
   qualityCount: number;
+  particleIndices: Uint32Array;
   qualityChanges: number;
   qualityLocked: boolean;
   previousFrame: number;
@@ -60,14 +60,6 @@ function disposeObject(obj: THREE.Object3D) {
       for (const material of [object.material].flat()) material.dispose();
     }
   });
-}
-
-function roleForMesh(object: THREE.Mesh) {
-  const name = object.name.toLowerCase();
-  if (name.includes("window")) return ASSEMBLY_ROLE.window;
-  if (name.includes("door")) return ASSEMBLY_ROLE.door;
-  if (name.includes("floor")) return ASSEMBLY_ROLE.floor;
-  return ASSEMBLY_ROLE.wall;
 }
 
 function createIndicators(openings: HostedOpening[], job: Job, view: ViewMode) {
@@ -456,8 +448,10 @@ export function Model3DViewer({
             for (const material of [object.material].flat()) {
               material.transparent = true;
               material.opacity = 0;
+              material.depthWrite = false;
             }
           });
+          node.dataset.visibleMeshCount = "0";
           runtime.indicators.visible = false;
 
           const cubeSize = targets.cubeSize;
@@ -484,22 +478,15 @@ export function Model3DViewer({
 
           const matrix = new THREE.Matrix4();
           const poseScratch = createAssemblyPoseScratch();
-          const solidMeshes: THREE.Mesh[] = [];
-          const solidRoles: Array<
-            (typeof ASSEMBLY_ROLE)[keyof typeof ASSEMBLY_ROLE]
-          > = [];
-          const solidBounds: THREE.Box3[] = [];
-          gltf.scene.updateWorldMatrix(true, true);
-          gltf.scene.traverse((object) => {
-            if (!(object instanceof THREE.Mesh)) return;
-            solidMeshes.push(object);
-            solidRoles.push(roleForMesh(object));
-            solidBounds.push(new THREE.Box3().setFromObject(object));
-          });
+          const solidMeshes = targets.sourceMeshes;
+          const surfaceProgressByMesh = new Float32Array(solidMeshes.length);
+          const particleIndices = new Uint32Array(targets.count);
+          for (let i = 0; i < targets.count; i++) particleIndices[i] = i;
           const frameIntervals = new Float32Array(60);
-          const duration = ASSEMBLY_DURATION_SECONDS;
+          const duration = targets.duration;
           let finished = false;
           let hiddenAt = 0;
+          let visibleMeshCount = 0;
 
           const finish = () => {
             if (finished) return;
@@ -511,6 +498,7 @@ export function Model3DViewer({
               for (const material of [object.material].flat()) {
                 material.transparent = false;
                 material.opacity = 1;
+                material.depthWrite = true;
               }
             });
             runtime.indicators.visible = true;
@@ -537,6 +525,7 @@ export function Model3DViewer({
             gltfScene: gltf.scene,
             matrix,
             solidMeshes,
+            particleIndices,
             frameIntervals,
             frameIndex: 0,
             qualityCount: targets.count,
@@ -588,7 +577,7 @@ export function Model3DViewer({
                 node.dataset.frameMedianMs = median.toFixed(1);
                 node.dataset.frameLongestMs = longest.toFixed(1);
                 node.dataset.frameP95Ms = p95.toFixed(1);
-                const minimumCount = profile.lightweight ? 500 : 1000;
+                const minimumCount = profile.lightweight ? 400 : 800;
                 const reducedCount = Math.max(
                   minimumCount,
                   Math.floor(reveal.qualityCount * 0.7),
@@ -603,6 +592,19 @@ export function Model3DViewer({
                   reveal.frameIndex = 0;
                   reveal.previousFrame = now;
                   particles.count = reveal.qualityCount;
+                  for (let slot = 0; slot < reveal.qualityCount; slot++) {
+                    const targetIndex = Math.floor(
+                      ((slot + 0.5) * targets.count) / reveal.qualityCount,
+                    );
+                    reveal.particleIndices[slot] = targetIndex;
+                    particles.setColorAt(
+                      slot,
+                      assemblyFragmentColor(
+                        assemblyRoleFromValue(targets.roles[targetIndex]),
+                      ),
+                    );
+                  }
+                  particles.instanceColor!.needsUpdate = true;
                   node.dataset.particleCount = String(reveal.qualityCount);
                   node.dataset.frameQualityChanges = String(
                     reveal.qualityChanges,
@@ -617,25 +619,41 @@ export function Model3DViewer({
                   }
                 }
               }
-              for (let i = 0; i < reveal.qualityCount; i++) {
-                const role = targets.roles[i];
-                const roleStart =
-                  role === ASSEMBLY_ROLE.floor
-                    ? 0
-                    : role === ASSEMBLY_ROLE.wall
-                      ? 1.15
-                      : 2.2;
-                const roleActive = assemblyProgress(
+              for (let j = 0; j < solidMeshes.length; j++) {
+                const mesh = solidMeshes[j];
+                const surfaceProgress = assemblySurfaceProgress(
                   elapsed,
-                  roleStart,
-                  0.42,
+                  targets.meshSettleTimes[j],
+                );
+                surfaceProgressByMesh[j] = surfaceProgress;
+                const shouldBeVisible = surfaceProgress > 0;
+                if (mesh.visible !== shouldBeVisible) {
+                  mesh.visible = shouldBeVisible;
+                  visibleMeshCount += shouldBeVisible ? 1 : -1;
+                  node.dataset.visibleMeshCount = String(visibleMeshCount);
+                }
+                if (shouldBeVisible) {
+                  for (const meshMaterial of [mesh.material].flat()) {
+                    meshMaterial.transparent = true;
+                    meshMaterial.depthWrite = false;
+                    meshMaterial.opacity = surfaceProgress;
+                  }
+                }
+              }
+
+              for (let slot = 0; slot < reveal.qualityCount; slot++) {
+                const i = reveal.particleIndices[slot];
+                const sourceIndex = targets.meshIndices[i];
+                const visibilityProgress = assemblyParticleVisibility(
+                  elapsed,
+                  targets.delays[i],
+                  surfaceProgressByMesh[sourceIndex],
                 );
                 updateAssemblyParticlePose(
                   targets,
                   i,
                   elapsed,
-                  roleActive,
-                  true,
+                  visibilityProgress,
                   poseScratch,
                 );
                 matrix.compose(
@@ -643,54 +661,15 @@ export function Model3DViewer({
                   poseScratch.quaternion,
                   poseScratch.scale,
                 );
-                particles.setMatrixAt(i, matrix);
+                particles.setMatrixAt(slot, matrix);
               }
               particles.instanceMatrix.needsUpdate = true;
 
-              for (let j = 0; j < reveal.solidMeshes.length; j++) {
-                const mesh = reveal.solidMeshes[j];
-                const role = solidRoles[j];
-                const bounds = solidBounds[j];
-                const normalizedHeight =
-                  runtime.box.max.y > runtime.box.min.y
-                    ? THREE.MathUtils.clamp(
-                        (bounds.max.y - runtime.box.min.y) /
-                          (runtime.box.max.y - runtime.box.min.y),
-                        0,
-                        1,
-                      )
-                    : 0;
-                const start =
-                  role === ASSEMBLY_ROLE.floor
-                    ? 0.45
-                    : role === ASSEMBLY_ROLE.door ||
-                        role === ASSEMBLY_ROLE.window
-                      ? 2.15 + normalizedHeight * 1.05
-                      : 1.15 + normalizedHeight * 2.35;
-                const surfaceProgress = assemblyProgress(
-                  elapsed,
-                  start,
-                  role === ASSEMBLY_ROLE.floor ? 0.82 : 0.72,
-                );
-                mesh.visible = surfaceProgress > 0.01;
-                if (mesh.visible) {
-                  for (const meshMaterial of [mesh.material].flat()) {
-                    meshMaterial.transparent = true;
-                    meshMaterial.opacity = surfaceProgress;
-                  }
-                }
-              }
               for (const indicator of runtime.indicators.children) {
                 indicator.visible =
-                  elapsed >= 4.8 || indicator.position.y <= runtime.box.max.y;
+                  elapsed >= duration - ASSEMBLY_SURFACE_FADE_SECONDS ||
+                  indicator.position.y <= runtime.box.max.y;
               }
-              material.opacity = THREE.MathUtils.clamp(
-                1 -
-                  (elapsed - ASSEMBLY_FADE_START_SECONDS) /
-                    (duration - ASSEMBLY_FADE_START_SECONDS),
-                0,
-                1,
-              );
               if (elapsed >= duration) finish();
             },
             finish,
