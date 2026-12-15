@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { semanticPalette } from "./jobs";
 
 export type AssemblyTargets = {
   targets: Float32Array;
@@ -13,6 +14,10 @@ export type AssemblyTargets = {
   roles: Uint8Array;
   groundY: number;
   cubeSize: number;
+  footprintMinX: number;
+  footprintMinZ: number;
+  footprintMaxX: number;
+  footprintMaxZ: number;
   count: number;
   setupMs: number;
 };
@@ -36,6 +41,35 @@ export const ASSEMBLY_ROLE = {
   window: 2,
   floor: 3,
 } as const;
+
+export type AssemblyRole =
+  (typeof ASSEMBLY_ROLE)[keyof typeof ASSEMBLY_ROLE];
+
+export function assemblyRoleFromValue(value: number): AssemblyRole {
+  if (
+    value === ASSEMBLY_ROLE.wall ||
+    value === ASSEMBLY_ROLE.door ||
+    value === ASSEMBLY_ROLE.window ||
+    value === ASSEMBLY_ROLE.floor
+  ) {
+    return value;
+  }
+  throw new RangeError(`Unknown assembly role: ${value}`);
+}
+
+export function assemblyFragmentColor(
+  role: AssemblyRole,
+) {
+  return new THREE.Color(
+    role === ASSEMBLY_ROLE.door
+      ? semanticPalette.door
+      : role === ASSEMBLY_ROLE.window
+        ? semanticPalette.window
+        : role === ASSEMBLY_ROLE.floor
+          ? semanticPalette.floor
+          : semanticPalette.wall,
+  );
+}
 
 export function selectAssemblyProfile({
   hardwareConcurrency = 8,
@@ -72,7 +106,7 @@ type WeightedMesh = {
   triangles: { a: THREE.Vector3; b: THREE.Vector3; c: THREE.Vector3; area: number }[];
   area: number;
   color: THREE.Color;
-  role: (typeof ASSEMBLY_ROLE)[keyof typeof ASSEMBLY_ROLE];
+  role: AssemblyRole;
 };
 
 function mulberry32(seed: number) {
@@ -158,6 +192,7 @@ export function buildAssemblyTargets(
       if (material instanceof THREE.MeshStandardMaterial)
         color = material.color.clone();
     }
+    color = assemblyFragmentColor(role);
     weighted.push({ triangles, area: meshArea, color, role });
   });
 
@@ -176,6 +211,10 @@ export function buildAssemblyTargets(
       roles: new Uint8Array(0),
       groundY: 0,
       cubeSize: 0,
+      footprintMinX: 0,
+      footprintMinZ: 0,
+      footprintMaxX: 0,
+      footprintMaxZ: 0,
       count: 0,
       setupMs: performance.now() - started,
     };
@@ -267,6 +306,7 @@ export function buildAssemblyTargets(
       colors[ti + 1] = mesh.color.g;
       colors[ti + 2] = mesh.color.b;
       roles[offset] = mesh.role;
+      const role = mesh.role;
 
       const footprintX = size.x > 0
         ? THREE.MathUtils.clamp((tx - box.min.x) / size.x, 0, 1)
@@ -274,16 +314,35 @@ export function buildAssemblyTargets(
       const footprintZ = size.z > 0
         ? THREE.MathUtils.clamp((tz - box.min.z) / size.z, 0, 1)
         : 0.5;
-      const patchX = THREE.MathUtils.clamp(
-        box.min.x + footprintX * size.x + (random() - 0.5) * radius * 0.12,
-        box.min.x - size.x * 0.08,
-        box.max.x + size.x * 0.08,
-      );
-      const patchZ = THREE.MathUtils.clamp(
-        box.min.z + footprintZ * size.z + (random() - 0.5) * radius * 0.12,
-        box.min.z - size.z * 0.08,
-        box.max.z + size.z * 0.08,
-      );
+      const outward = radius * (0.16 + random() * 0.16);
+      const edgeX =
+        footprintX < 0.5
+          ? box.min.x - outward
+          : box.max.x + outward;
+      const edgeZ =
+        footprintZ < 0.5
+          ? box.min.z - outward
+          : box.max.z + outward;
+      const patchX =
+        role === ASSEMBLY_ROLE.floor
+          ? THREE.MathUtils.clamp(
+              box.min.x +
+                footprintX * size.x +
+                (random() - 0.5) * radius * 0.12,
+              box.min.x,
+              box.max.x,
+            )
+          : edgeX + (random() - 0.5) * radius * 0.08;
+      const patchZ =
+        role === ASSEMBLY_ROLE.floor
+          ? THREE.MathUtils.clamp(
+              box.min.z +
+                footprintZ * size.z +
+                (random() - 0.5) * radius * 0.12,
+              box.min.z,
+              box.max.z,
+            )
+          : edgeZ + (random() - 0.5) * radius * 0.08;
       starts[ti] = patchX;
       starts[ti + 1] = box.min.y + cubeSize * 0.5;
       starts[ti + 2] = patchZ;
@@ -299,7 +358,6 @@ export function buildAssemblyTargets(
       const section =
         Math.abs(Math.round(tx / Math.max(size.x / 5, 0.001))) +
         Math.abs(Math.round(tz / Math.max(size.z / 5, 0.001)));
-      const role = roles[offset];
       if (role === ASSEMBLY_ROLE.floor) {
         delays[offset] = random() * 0.18;
         durations[offset] = 1.05 + random() * 0.25;
@@ -336,6 +394,10 @@ export function buildAssemblyTargets(
     roles,
     groundY: box.min.y,
     cubeSize,
+    footprintMinX: box.min.x,
+    footprintMinZ: box.min.z,
+    footprintMaxX: box.max.x,
+    footprintMaxZ: box.max.z,
     count: offset,
     setupMs: performance.now() - started,
   };
