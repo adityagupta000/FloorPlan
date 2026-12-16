@@ -20,10 +20,10 @@ flowchart TD
     B --> C["Try rectilinear regularization"]
     C --> D{"Accepted as safe?"}
     D -->|"Yes"| E["Use regularized plan shapes"]
-    D -->|"No / exception"| M["Try shared-boundary smoothing and axis fitting"]
-    M --> N{"Accepted as safe?"}
-    N -->|"Yes"| E
-    N -->|"No / exception"| F["Use footprint and bounded boundary-fitting path"]
+    D -->|"No / exception"| Smooth["Try shared-boundary smoothing and axis fitting"]
+    Smooth --> SafeSmooth{"Accepted as safe?"}
+    SafeSmooth -->|"Yes"| E
+    SafeSmooth -->|"No / exception"| F["Use footprint and bounded boundary-fitting path"]
     E --> G["Derive hosted and detached openings"]
     F --> G
     G --> H["Build fitted outline and revision-scoped opening IDs"]

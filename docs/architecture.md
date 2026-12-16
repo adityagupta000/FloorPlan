@@ -49,35 +49,35 @@ sequenceDiagram
     participant U as Browser UI
     participant W as Next.js web
     participant A as Flask API
-    participant S as SQLite + job files
+    participant S as SQLite and job files
     participant R as Worker
-    participant M as Predictor / geometry
+    participant M as Predictor and geometry
 
-    U->>W: POST /api/v1/jobs (one image)
+    U->>W: POST /api/v1/jobs with one image
     W->>A: Rewrite to private API
-    A->>S: Validate admission, save source, insert job
-    A-->>U: Job status + one-time access token
-    U->>W: POST /jobs/{id}/segment (Bearer)
+    A->>S: Validate admission and store source and job
+    A-->>U: Job status and one-time access token
+    U->>W: POST /jobs/id/segment with bearer token
     W->>A: Rewrite request
     A->>S: Change uploaded to segment_queued
-    A-->>U: 202 + job status
+    A-->>U: 202 and job status
     loop While queued or running
-        U->>W: GET /jobs/{id}
-        W->>A: Rewrite request with Bearer
+        U->>W: GET /jobs/id
+        W->>A: Rewrite request with bearer token
         A->>S: Read authorized job state
         A-->>U: Current status
     end
     R->>S: Claim queued attempt
     R->>M: Predict five-class mask
     M-->>R: Source-sized label mask
-    R->>S: Save labels and preview; commit review
-    U->>W: Save mask / confirm geometry
+    R->>S: Save labels and preview and commit review
+    U->>W: Save mask or confirm geometry
     W->>A: Authorized write request
-    A->>S: Save new revision / queue geometry
-    R->>M: Build scene and export GLB + OBJ
+    A->>S: Save new revision or queue geometry
+    R->>M: Build scene and export GLB and OBJ
     R->>S: Store artifacts and commit completed
     U->>W: GET protected artifact
-    W->>A: Rewrite with Bearer
+    W->>A: Rewrite with bearer token
     A->>S: Resolve registered artifact
     A-->>U: GLB or OBJ bytes
 ```
