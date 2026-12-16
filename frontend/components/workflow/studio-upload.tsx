@@ -66,6 +66,7 @@ export function StudioUpload({
             id="floor-plan-file"
             type="file"
             className="sr-only"
+            aria-label="Floor plan image"
             accept="image/png,image/jpeg"
             disabled={busy}
             aria-describedby="file-guidance"
