@@ -42,7 +42,7 @@ For the full local staging stack, the root README starts all services with:
 docker compose up -d --build
 ```
 
-Caddy is then available only on the host loopback interface. The root README also describes starting `web`, `api` and `worker` and browsing to `http://localhost:3000`; the supplied Compose file does not publish port 3000 on `web`. This docs set follows the actual Compose port mappings rather than assuming an unconfigured host mapping.
+Caddy is then available only on the host loopback interface at `https://localhost`. The Compose file does not publish port 3000 on `web`.
 
 ### Compose runtime topology
 
@@ -62,7 +62,7 @@ The diagram is the supplied Compose topology; it is not a public production desi
 
 ## Checkpoint setup
 
-The checkpoint is approximately 856 MB according to the root README. Keep it outside the source checkout and outside the jobs volume. Supply an absolute host path and a digest obtained independently from the trusted model release.
+Keep the checkpoint outside the source checkout and jobs volume. Supply an absolute host path and a digest obtained independently from the trusted model release.
 
 Linux/macOS example:
 

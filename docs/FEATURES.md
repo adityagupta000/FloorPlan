@@ -73,7 +73,7 @@ The application does not identify a drawing scale automatically from title block
 
 The review form accepts metres, centimetres, millimetres or feet for vertical values. Plan-level values cover wall height, door head height, window sill height and window head height. Hosted openings can receive their own applicable dimension overrides.
 
-Values are saved in metres and measured from finished floor level. The backend validates the values and applies the selected dimensions to geometry generation. The code-defined defaults and the README discrepancy are documented in [Geometry and measurements](GEOMETRY_AND_MEASUREMENTS.md); consult that document rather than relying on a copied default from an older status note.
+Values are saved in metres and measured from finished floor level. The backend validates the values and applies the selected dimensions to geometry generation. Current defaults and legacy migration values are documented in [Geometry and measurements](GEOMETRY_AND_MEASUREMENTS.md).
 
 ## 3D inspection and downloads
 

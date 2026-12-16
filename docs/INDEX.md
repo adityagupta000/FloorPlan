@@ -1,6 +1,6 @@
 # FloorPlan3D documentation
 
-This folder documents the FloorPlan3D implementation represented by the supplied source export. It is written against the checked-in code and the operational handoff in `ops/STATUS.md`; it does not describe planned features as if they were delivered.
+This folder documents the checked-in FloorPlan3D implementation. Dated operational evidence from `ops/STATUS.md` is identified separately from current source behavior.
 
 ## System at a glance
 
@@ -44,20 +44,17 @@ flowchart LR
 
 ## Scope and evidence
 
-The source export supplied for this documentation contains 69 listed paths, 66 of which contain file content. It includes the application, backend, frontend, tests, training utilities, Compose configuration and operational scripts. It does not include the trained checkpoint, private plan data, training split files, model release package, remote Git history or a deployed environment.
+The repository includes the application, backend, frontend, tests, training utilities, Compose configuration and operational scripts. The trained checkpoint and private plan data are not checked in.
 
 The documentation distinguishes three kinds of statements:
 
-- **Implemented behavior** is described from the source files in this export.
+- **Implemented behavior** is described from the current source files.
 - **Recorded evidence** is attributed to `ops/STATUS.md` and is treated as evidence from the dated run described there, not as a guarantee of current production behavior.
 - **Unverified or blocked behavior** is stated as such. It is not promoted to a supported production capability.
 
-## Important source-snapshot discrepancies
+## Current code and historical records
 
-1. `backend/measurements.py` defines new-job vertical defaults of 1.20 m wall height, 1.20 m door head, 0.60 m window sill and 1.05 m window head. The root README and a row in `ops/STATUS.md` repeat a different set: 2.50 m, 2.05 m, 0.85 m and 2.05 m. The code also defines that second set as `LEGACY_VERTICAL_DIMENSIONS`, and the `Store` migration applies it to rows migrating from schema version 1. These docs use the code-defined new-job defaults and record the discrepancy in [Geometry and measurements](GEOMETRY_AND_MEASUREMENTS.md).
-2. The root README says to open `http://localhost:3000` after starting the Compose `web`, `api` and `worker` services. The supplied `compose.yaml` does not publish the `web` container port to the host; the full Compose stack publishes Caddy only on loopback ports 80 and 443. See [Operations](OPERATIONS.md).
-3. `ops/STATUS.md` references `docs/release.md` and the root README refers to an earlier `docs/README.md` specification. Those files are not present in the supplied export. This documentation does not invent the missing historical release record or original specification.
-4. The status handoff mentions that a CI definition was exercised locally, but no CI workflow or configuration file is included in the supplied 69-path export. This documentation therefore does not describe a repository CI pipeline as present.
+New jobs use `DEFAULT_VERTICAL_DIMENSIONS` in `backend/measurements.py`. Older database rows may receive `LEGACY_VERTICAL_DIMENSIONS` during migration; see [Geometry and measurements](GEOMETRY_AND_MEASUREMENTS.md). The Compose stack exposes Caddy at `https://localhost`, not the web container's port 3000. The current CI workflow is `.github/workflows/ci.yml`. Older status notes may describe prior source revisions; consult the current code for implemented behavior.
 
 ## Documentation maintenance rule
 

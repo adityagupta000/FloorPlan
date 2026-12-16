@@ -83,7 +83,7 @@ The standard Compose worker uses CPU Torch and defaults to:
 
 ## Checkpoint loading
 
-The trained checkpoint is proprietary and is not included in the source export or Docker build context. It must be supplied by the operator as a regular file outside the checkout and outside the jobs volume.
+The trained checkpoint is not included in this repository or the Docker build context. It must be supplied by the operator as a regular file outside the checkout and outside the jobs volume.
 
 The worker requires:
 

@@ -4,7 +4,7 @@
 - [Checkpoint handling](#checkpoint-handling) · [Request and browser boundaries](#request-and-browser-boundaries) · [Admission and resource limits](#admission-and-resource-limits)
 - [Security boundary map](#security-boundary-map) · [Logging and operational access](#logging-and-operational-access) · [Known security gaps](#known-security-gaps) · [Related documentation](#related-documentation)
 
-> Security controls visible in the supplied source snapshot. This document describes implementation boundaries; it is not a security certification or penetration-test report.
+> Security controls visible in the current source. This document describes implementation boundaries; it is not a security certification or penetration-test report.
 
 ## Security boundary map
 
@@ -74,7 +74,7 @@ The upload route rejects requests whose `Sec-Fetch-Site` header is `cross-site`.
 
 In the supplied Compose configuration, Caddy publishes only loopback ports 80 and 443. It redirects HTTP to HTTPS for `localhost`, uses its internal certificate authority and overwrites the incoming `X-FP-Client-ID` header with the socket peer before proxying to Next.js. The Flask API accepts that identity header only when the direct peer resolves to the private `web` service. Direct local requests use their socket peer identity.
 
-This is a local staging configuration, not a public-domain ingress design. The configured Content Security Policy currently blocks inline Next.js scripts and prevents the staging UI from hydrating; this is recorded as a blocker in `ops/STATUS.md`.
+This is a local staging configuration, not a public-domain ingress design. `frontend/proxy.ts` sets a per-request nonce-based Content Security Policy, and Caddy does not set a second CSP. The earlier hydration failure and subsequent correction are recorded in `ops/STATUS.md`.
 
 ## Admission and resource limits
 
@@ -86,7 +86,7 @@ The code defaults include:
 | Decoded image side           |    8,192 px | Either image dimension                                                                  |
 | Decoded pixel count          |   4,000,000 | Total image pixels                                                                      |
 | Stored jobs                  |         128 | Job records                                                                             |
-| Admissions                   | 12 per hour | Client identity visible to API                                                          |
+| Admissions                   | 100 per hour | Client identity visible to API                                                         |
 | Simultaneous upload handlers |           2 | API process                                                                             |
 | Stage deadline               | 300 seconds | Worker attempt                                                                          |
 | Job expiry                   |    24 hours | Job access lifetime                                                                     |
@@ -94,7 +94,7 @@ The code defaults include:
 | Geometry command body        |       8 KiB | Stage request JSON                                                                      |
 | Mask revisions               |          32 | Edit revision ceiling; further edits are rejected once current revision is at the limit |
 
-These are configurable application defaults, not measured production capacity. The API's per-hour admission counter is based on the client identity visible to the API. When a shared proxy is used, it may see the proxy as the direct peer. `ops/STATUS.md` calls for a trusted upstream per-client limiter and a suitable aggregate API budget before shared/public deployment. No general-purpose public per-client rate-limiting service is included in this snapshot.
+These are configurable application defaults, not measured production capacity. The API's per-hour admission counter is based on the client identity visible to the API. When a shared proxy is used, it may see the proxy as the direct peer. `ops/STATUS.md` calls for a trusted upstream per-client limiter and a suitable aggregate API budget before shared/public deployment. No general-purpose public per-client rate-limiting service is included in the current configuration.
 
 ## Logging and operational access
 

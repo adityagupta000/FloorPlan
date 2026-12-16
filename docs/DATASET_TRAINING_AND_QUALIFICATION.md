@@ -113,7 +113,7 @@ The file also defines a `FocalLoss` class, but the active training loop uses wei
 
 Training output includes `configuration.json`, `best_model.pth`, training-history JSON, a training-history plot and prediction comparison images saved every five epochs. The script uses train and validation data; it does not automatically score the test split at the end. Final evaluation is a separate command.
 
-The script filename is `train_old.py`; the documentation does not assume that a newer trainer exists outside the supplied export.
+The checked-in training script is `train_old.py`.
 
 ## Metrics and evaluation
 

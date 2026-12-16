@@ -96,7 +96,7 @@ sequenceDiagram
 | Geometry          | Shapely and Trimesh, with `mapbox-earcut`      | Vectorizes labels, builds extruded meshes and exports GLB/OBJ                                                  |
 | Local ingress     | Caddy 2.10.2                                   | Loopback HTTP-to-HTTPS redirect, internal localhost certificate and response security headers                  |
 
-There is no Redis queue, PostgreSQL database, cloud object-storage service, hosted inference endpoint or separate scheduler in this source snapshot. Queued work is represented in SQLite and consumed by the worker.
+There is no Redis queue, PostgreSQL database, cloud object-storage service, hosted inference endpoint or separate scheduler in the current repository. Queued work is represented in SQLite and consumed by the worker.
 
 ## Job state flow
 
@@ -130,7 +130,7 @@ A worker attempt has a unique attempt ID and deadline. Publication updates are c
 | `backend/migrations/`  | Initial SQLite schema migration                                                                         |
 | `frontend/app/`        | Next.js root layout and home page                                                                       |
 | `frontend/components/` | Landing page, workflow/review UI, Three.js model viewer and controls                                    |
-| `frontend/lib/`        | API client/types, grayscale PNG encoding and assembly-reveal implementation/tests                       |
+| `frontend/lib/`        | API client/types, grayscale PNG encoding and decoding, assembly motion/camera, lighting and tests         |
 | `ops/`                 | Caddy configuration, backup and cleanup scripts, model qualification command and status handoff         |
 | `tests/`               | Python API/pipeline, boundary, dataset, maintenance, watchdog, model and browser smoke tests            |
 | `training/`            | Dataset conversion, metrics, validation comparison, confusion/evaluation and training script            |

@@ -15,14 +15,15 @@
 | `tests/test_data.py`                   | Dataset manifest and audit behavior                                                                        | `unittest` discovery            |
 | `tests/test_maintenance.py`            | Snapshot, restore, verification and cleanup behavior                                                       | `unittest` discovery            |
 | `tests/test_watchdog.py`               | Worker supervisor recovery and stale-attempt behavior                                                      | `unittest` discovery            |
-| `tests/test_regularize.py`             | Rectilinear regularization, openings, fallback behavior and export checks                                  | `pytest`-style tests            |
+| `tests/test_regularize.py`             | Rectilinear and complex-plan smoothing, openings, topology, fallback and export checks                      | `pytest`-style tests            |
 | `tests/model_smoke.py`                 | Offline model construction, strict hash check and repeated inference with a temporary untrained checkpoint | `python -m tests.model_smoke`   |
 | `tests/browser_smoke.py`               | Browser workflow with a synthetic segmentation worker and temporary local services                         | `python -m tests.browser_smoke` |
-| `frontend/lib/assembly-reveal.test.ts` | Particle assembly target generation                                                                        | `npm run test:assembly`         |
+| `frontend/lib/assembly-reveal.test.ts` | Assembly motion, camera and lighting behavior                                                              | `npm run test:assembly`         |
+| `frontend/lib/decode-mask.test.ts`     | Browser-side grayscale mask decoding and validation                                                        | `npx tsx --test lib/decode-mask.test.ts` from `frontend/` |
 
 `tests/test_regularize.py` imports `pytest` and uses fixtures and pytest decorators. `pytest` is not listed in `backend/requirements.txt`, `backend/requirements-model.txt` or `training/requirements.txt`; install it separately to run that file. The other listed Python test modules use `unittest` test cases.
 
-The frontend `package.json` defines `dev`, `build`, `start`, `typecheck` and `test:assembly`. It does not define `npm test`, `npm run lint` or a broader frontend test suite in this export.
+The frontend `package.json` defines `dev`, `build`, `start`, `typecheck` and `test:assembly`. The mask decoder test can be run directly with `tsx`; there is no `npm test` or `npm run lint` script.
 
 ## Run the checks
 
@@ -35,7 +36,7 @@ python -m pytest -v tests/test_regularize.py
 python -m tests.model_smoke
 ```
 
-The browser smoke test requires a production frontend build, Python Playwright, Chromium and its executable path. It starts a local API, a synthetic worker and the built frontend on local ports; it is not a test against the trained model or the Caddy HTTPS staging path.
+The browser smoke test requires a production frontend build, Python Playwright and Chromium. Set `CHROMIUM` to an executable path when using a custom browser; otherwise Playwright uses its installed Chromium. It starts a local API, a synthetic worker and the built frontend on local ports; it is not a test against the trained model or the Caddy HTTPS staging path.
 
 ```sh
 cd frontend
@@ -43,8 +44,8 @@ npm ci
 npm run build
 cd ..
 python -m pip install playwright
-# Install the matching Playwright Chromium browser separately.
-CHROMIUM=/path/to/chromium python -m tests.browser_smoke
+python -m playwright install chromium
+python -m tests.browser_smoke
 ```
 
 Frontend checks from `frontend/`:
@@ -52,11 +53,12 @@ Frontend checks from `frontend/`:
 ```sh
 npm ci
 npm run test:assembly
+npx tsx --test lib/decode-mask.test.ts
 npm run typecheck
 npm run build
 ```
 
-The repository does not include a single script that combines all these commands into one test target. The exact dependencies and platform requirements should be checked before running the browser and model tests on a new host.
+The CI workflow in `.github/workflows/ci.yml` installs dependencies, runs the Python suite, typechecks and builds the frontend, runs the browser smoke test, and builds container targets. The model smoke test and frontend `tsx` tests remain separate entry points. Check dependencies and platform requirements before running these commands on a new host.
 
 ## What each test covers
 
@@ -65,7 +67,7 @@ The repository does not include a single script that combines all these commands
 - **Dataset tests** exercise manifest construction, split/hash auditing and duplicate detection behavior.
 - **Maintenance tests** exercise snapshots, verification, restore and expiry cleanup against temporary data.
 - **Watchdog tests** exercise worker supervision when a worker becomes unhealthy or an attempt must be replaced.
-- **Regularization tests** exercise rectilinear plans, boundary alignment, wall thickness, opening placement and fallback behavior on unsupported plans.
+- **Regularization tests** exercise rectilinear and complex plans, boundary and axis alignment, wall thickness, opening placement, topology preservation, fallback behavior and export.
 - **Model smoke** creates a temporary checkpoint from the architecture's own untrained state dictionary. It verifies digest rejection, strict loading, output shape/class range and deterministic repeated inference. It does not test the supplied trained model's accuracy.
 - **Browser smoke** uses a `SyntheticPredictor` and temporary local services. It exercises browser upload, segmentation, mask editing, fitted-outline display, per-opening input and generated artifact download. It is synthetic integration evidence, not a trained-model quality test.
 
@@ -124,7 +126,7 @@ The API's built-in admission limit is not a substitute for a trusted per-client 
 
 `ops/STATUS.md` states that no production deployment, release, cutover, public exposure or PR creation was performed during the recorded work. Missing trusted holdout qualification, incomplete external backup configuration and unverified public operations remain release gates. This document does not authorize deployment or deletion scheduling.
 
-The handoff references `docs/release.md` for more detailed release identities and evidence, but that file is not present in the supplied source export. It is not reconstructed here.
+The historical handoff references `docs/release.md`, which is not present in the current repository. Its release evidence is not reconstructed here.
 
 ## Related documentation
 

@@ -2,9 +2,9 @@
 
 - [Frontend](#frontend) · [Backend runtime](#backend-runtime) · [Model and inference](#model-and-inference)
 - [Geometry and file formats](#geometry-and-file-formats) · [Persistence and operations](#persistence-and-operations) · [Training and evaluation](#training-and-evaluation)
-- [Development and test tooling](#development-and-test-tooling) · [Not present in this source snapshot](#not-present-in-this-source-snapshot) · [Related documentation](#related-documentation)
+- [Development and test tooling](#development-and-test-tooling) · [Not present in the repository](#not-present-in-the-repository) · [Related documentation](#related-documentation)
 
-> Technologies and pinned dependency declarations found in the supplied FloorPlan3D source export. Package versions shown with ranges are the ranges declared in `frontend/package.json`, not independently verified lockfile resolutions.
+> Technologies and dependency declarations in the current repository. Package versions shown with ranges are declarations from `frontend/package.json`; exact resolved versions are in the committed lockfile.
 
 ## Frontend
 
@@ -20,7 +20,7 @@
 | `clsx`                 | `^2.1.1`         | Conditional class composition                                         |
 | `tailwind-merge`       | `^3.4.0`         | Tailwind class conflict merging                                       |
 | `tw-animate-css`       | `^1.4.0`         | CSS animation utilities                                               |
-| `tsx`                  | `^4.20.6`        | Runs the TypeScript assembly-reveal test                              |
+| `tsx`                  | `^4.20.6`        | Runs the TypeScript assembly and mask-decoder tests                    |
 
 The frontend container uses `node:24-bookworm-slim`. The Docker build runs `npm ci`, `npm run typecheck`, `npm run build` and then removes development dependencies for the runtime image.
 
@@ -49,7 +49,7 @@ The API image is based on `python:3.12-slim`. It runs as the `floorplan` user wi
 | PyTorch     | `2.10.0`         | Model definition, checkpoint loading and CPU inference |
 | torchvision | `0.25.0`         | ResNet50 encoder and image transformations             |
 
-The worker Docker target installs the CPU wheels from the PyTorch CPU package index. The runtime architecture is a ResNet50 encoder with a U-Net-style decoder and attention gates. The trusted trained checkpoint is supplied by the operator and is not stored in this repository export.
+The worker Docker target installs the CPU wheels from the PyTorch CPU package index. The runtime architecture is a ResNet50 encoder with a U-Net-style decoder and attention gates. The trusted trained checkpoint is supplied by the operator and is not stored in the repository.
 
 ## Geometry and file formats
 
@@ -78,7 +78,7 @@ The mask contract is a one-channel 8-bit PNG with class IDs 0 through 4. The col
 | `flock`               | Serializes host backup and cleanup wrappers through a shared lock           |
 | SHA-256               | Checkpoint, source/derived artifact and backup integrity checks             |
 
-The application does not use a network database or object-storage service in this snapshot. The Compose `jobs` named volume is shared by the API and worker; `caddy_data` and `caddy_config` persist Caddy state.
+The application does not use a network database or object-storage service. The Compose `jobs` named volume is shared by the API and worker; `caddy_data` and `caddy_config` persist Caddy state.
 
 ## Training and evaluation
 
@@ -96,16 +96,16 @@ The training requirement file includes the backend model dependencies and adds O
 - `unittest` is used by the Python integration and boundary test modules.
 - `pytest` is used by `tests/test_regularize.py`, but is not declared in the supplied requirements files.
 - Python Playwright is used by `tests/browser_smoke.py`; Playwright is not declared in the supplied runtime or training requirements.
-- The frontend assembly-reveal test uses `tsx --test`.
+- The frontend assembly and mask-decoder tests use `tsx --test`.
 - TypeScript checking uses `tsc --noEmit`; production frontend compilation uses `next build --webpack`.
 
-The source export lists `frontend/package-lock.json`, but does not include its content. This document therefore reports the package declarations from `package.json` and does not claim exact resolved frontend dependency versions.
+`frontend/package-lock.json` is committed and records resolved frontend dependency versions. The version ranges above come from `frontend/package.json`.
 
-## Not present in this source snapshot
+## Not present in the repository
 
-The supplied source does not show Redis, PostgreSQL, Supabase, cloud object storage, a hosted inference API, a distributed task queue, Kubernetes configuration, a general-purpose authentication provider or a production CDN. The job queue and metadata are local SQLite; artifacts are stored on the local filesystem volume.
+The repository does not include Redis, PostgreSQL, Supabase, cloud object storage, a hosted inference API, a distributed task queue, Kubernetes configuration, a general-purpose authentication provider or a production CDN. The job queue and metadata are local SQLite; artifacts are stored on the local filesystem volume.
 
-No CI workflow configuration is present in the supplied 69-path file listing. `ops/STATUS.md` has a historical note about local exercise of a CI definition, but the definition itself is not available in this export.
+The repository includes `.github/workflows/ci.yml` for automated checks. Its existence does not establish that any particular run passed; see the workflow and current CI results for that status.
 
 ## Related documentation
 
