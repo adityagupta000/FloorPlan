@@ -106,7 +106,7 @@ The code also defines `LEGACY_VERTICAL_DIMENSIONS`:
 
 When `Store` migrates a version-1 database to version 2, it fills missing saved dimensions using the legacy values. This is different from the defaults used when creating a new job under the current code.
 
-**Documentation discrepancy:** the root `README.md` and the Phase 5 table in `ops/STATUS.md` describe the legacy values as defaults. The current implementation imports `DEFAULT_VERTICAL_DIMENSIONS` for new jobs and uses 1.20 / 1.20 / 0.60 / 1.05 m. These docs report the code behavior for new jobs and retain this warning so a reader does not mistake the legacy values for the current creation defaults.
+The Phase 5 table in `ops/STATUS.md` records the legacy values as historical values and distinguishes them from current new-job defaults. The current root `README.md` does not list numeric vertical defaults.
 
 Vertical inputs are validated before generation:
 
