@@ -26,7 +26,8 @@ import numpy as np
 import shapely
 from scipy import ndimage as ndi
 from shapely import box, unary_union
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, LineString
+from shapely.ops import polygonize, linemerge
 
 WALL, DOOR, WINDOW, FLOOR = 1, 2, 3, 4
 
@@ -55,6 +56,168 @@ class PlanShapes(dict):
 class Regularized:
     shapes: dict
     report: dict = field(default_factory=dict)
+
+
+def _polygon_parts(geometry):
+    if geometry.is_empty:
+        return []
+    if isinstance(geometry, Polygon):
+        return [geometry]
+    return [part for child in getattr(geometry, "geoms", []) for part in _polygon_parts(child)]
+
+
+def _square_near_axial_edges(lines, tolerance, thickness):
+    """Align long nearly axial runs, sharing vertex positions at every junction.
+
+    Genuine diagonals and short details do not vote for an axis. Limit the total
+    displacement of each cluster so a series of small slopes cannot drift.
+    """
+    coords = [list(line.coords) for line in lines]
+    points = sorted({p for ring in coords for p in ring})
+    indices = {p: i for i, p in enumerate(points)}
+    result = np.asarray(points, dtype=float)
+    for axis in (0, 1):
+        parent = list(range(len(points)))
+        def root(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        for ring in coords:
+            for a, b in zip(ring, ring[1:]):
+                along = abs(a[1-axis] - b[1-axis])
+                across = abs(a[axis] - b[axis])
+                if along >= 3 * thickness and across <= min(2*tolerance, along*0.06):
+                    parent[root(indices[a])] = root(indices[b])
+        groups = {}
+        for i in range(len(points)):
+            groups.setdefault(root(i), []).append(i)
+        for group in groups.values():
+            values = np.asarray([points[i][axis] for i in group])
+            target = float(np.median(values))
+            if np.max(abs(values-target)) <= tolerance:
+                result[group, axis] = target
+    return [LineString([result[indices[p]] for p in ring]) for ring in coords]
+
+
+def smooth_complex_plan(labels, shapes):
+    """Simplify shared boundaries without requiring enclosed, Manhattan-only rooms.
+
+    Unlike CAD reconstruction this keeps the existing topology and opening geometry.
+    Tolerance follows wall thickness, not image dimensions or overall plan size.
+    Return None if any displacement, topology, or coverage check fails.
+    """
+    estimate = estimate_thickness(np.isin(labels, (WALL, DOOR, WINDOW)))
+    if estimate is None or estimate[0] < MIN_THICKNESS_PX:
+        return None
+    thickness = estimate[0]
+    tolerances = [min(6.0, max(1.5, thickness * factor)) for factor in (0.32, 0.24, 0.16)]
+    height, width = labels.shape
+    domain = box(-0.5, -0.5, width - 0.5, height - 0.5)
+    source = {0: domain.difference(unary_union(list(shapes.values()))), **shapes}
+    # Node shared edges first: raster unions can have unmatched collinear vertices.
+    regions = list(polygonize(unary_union([
+        geometry.boundary for geometry in source.values() if not geometry.is_empty
+    ])))
+    classes = []
+    for region in regions:
+        point = region.representative_point()
+        x = min(width - 1, max(0, int(np.floor(point.x + 0.5))))
+        y = min(height - 1, max(0, int(np.floor(point.y + 0.5))))
+        classes.append(int(labels[y, x]))
+    if not regions or len(regions) > 45000 or not shapely.coverage_is_valid(regions):
+        return None
+
+    # Fit shared edge chains by distance first. Area-based coverage simplification
+    # alone retains long shallow raster steps even on otherwise straight walls.
+    chains = linemerge(unary_union([region.boundary for region in regions]))
+    for tolerance in dict.fromkeys(tolerances):
+        try:
+            lines = [
+                chain.simplify(tolerance, preserve_topology=True)
+                for chain in getattr(chains, "geoms", [chains])
+            ]
+            for fitted, mode in (( _square_near_axial_edges(lines, tolerance, thickness), "shared_edge_axis_fitting"),
+                                 (lines, "shared_edge_line_fitting")):
+                straight = list(polygonize(unary_union(fitted)))
+                if straight and shapely.coverage_is_valid(straight):
+                    candidates = {cls: [] for cls in source}
+                    for region in straight:
+                        owner = max(source, key=lambda cls: region.intersection(source[cls]).area)
+                        candidates[owner].append(region)
+                    result = _validate_smoothed_coverage(
+                        {cls: unary_union(parts) for cls, parts in candidates.items()},
+                        source, shapes, tolerance, thickness, domain,
+                    )
+                    if result is not None:
+                        result.report["mode"] = mode
+                        return result
+            result = _smooth_coverage_at_tolerance(
+                regions, classes, source, shapes, tolerance, estimate[0], domain
+            )
+        except shapely.GEOSException:
+            # A narrow junction can fail at one strength while remaining valid
+            # at the next, less aggressive tolerance.
+            continue
+        if result is not None:
+            return result
+    return None
+
+
+def _smooth_coverage_at_tolerance(regions, classes, source, shapes, tolerance, thickness, domain):
+    simplified = shapely.coverage_simplify(regions, tolerance, simplify_boundary=False)
+    if not shapely.coverage_is_valid(simplified):
+        return None
+    candidates = {
+        cls: unary_union([part for part, owner in zip(simplified, classes) if owner == cls])
+        for cls in source
+    }
+    return _validate_smoothed_coverage(candidates, source, shapes, tolerance, thickness, domain)
+
+
+def _validate_smoothed_coverage(candidates, source, shapes, tolerance, thickness, domain):
+    # Keep jambs, sills, piers, and opening IDs exactly as reviewed. All classes use
+    # the same protected area so the join remains a partition without cracks.
+    protected = unary_union([shapes[DOOR], shapes[WINDOW]]).buffer(
+        max(1.5, thickness * 0.25), join_style="mitre"
+    )
+    if not protected.is_empty:
+        candidates = {
+            cls: unary_union([candidate.difference(protected), source[cls].intersection(protected)])
+            for cls, candidate in candidates.items()
+        }
+    candidates = {cls: shapely.set_precision(unary_union(_polygon_parts(geometry)), 0.000001)
+                  for cls, geometry in candidates.items()}
+    for cls, before in source.items():
+        after = candidates[cls]
+        old_parts, new_parts = _polygon_parts(before), _polygon_parts(after)
+        if (not after.is_valid or len(old_parts) != len(new_parts)
+                or sum(len(p.interiors) for p in old_parts) != sum(len(p.interiors) for p in new_parts)):
+            return None
+        if not before.is_empty:
+            if shapely.hausdorff_distance(before, after) > tolerance + 1e-6:
+                return None
+            if before.intersection(after).area / max(before.union(after).area, 1e-9) < 0.92:
+                return None
+    all_parts = [part for geometry in candidates.values() for part in _polygon_parts(geometry)]
+    union = unary_union(all_parts)
+    # Clipping at the protected boundary may introduce extra collinear vertices;
+    # compare actual areas rather than requiring identical edge segmentation.
+    if (sum(part.area for part in all_parts) - union.area > 1e-6
+            or union.symmetric_difference(domain).area > 1e-6):
+        return None
+    for left in range(5):
+        for right in range(left + 1, 5):
+            if source[left].is_empty or source[right].is_empty:
+                continue
+            before_touch = source[left].boundary.intersection(source[right].boundary).length > 1e-8
+            after_touch = candidates[left].boundary.intersection(candidates[right].boundary).length > 1e-8
+            if before_touch != after_touch:
+                return None
+    return Regularized(
+        {cls: candidates[cls] for cls in range(1, 5)},
+        {"mode": "shared_boundary_smoothing", "tolerance_px": tolerance},
+    )
 
 
 @dataclass
@@ -448,6 +611,10 @@ def regularize_labels(labels, uniform_thickness=False):
 
     wall_union = unary_union([b.rect() for b in bands] + pillars)
     rects, skipped = _place_openings(clean, bands, t_est)
+    # A small diagonal opening must not disappear just because most walls are axial.
+    # Let the shared-boundary path retain it instead of accepting a partial rebuild.
+    if skipped:
+        return None
     doors = unary_union(rects[DOOR]) if rects[DOOR] else Polygon()
     windows = unary_union(rects[WINDOW]) if rects[WINDOW] else Polygon()
     walls = wall_union.difference(unary_union([doors, windows]))

@@ -22,12 +22,12 @@ The API and worker must use the same `FP_ROOT`. The configured root must be abso
 
 `backend/migrations/001_jobs.sql` creates the initial schema and sets `PRAGMA user_version=1`. `Store` performs the in-code migration to schema version 2 on startup. Unsupported schema versions cause startup to fail.
 
-| Table | Main contents |
-| --- | --- |
-| `jobs` | Job ID, token hash, creation/expiry timestamps, source dimensions, state, revisions, attempt/deadline, saved parameters, error/warnings and model identity |
-| `artifacts` | Job ID, artifact kind/version, opaque storage key, byte length and SHA-256 digest |
-| `admissions` | Hashed client identity and admission timestamp used for the rolling one-hour limit |
-| `worker` | Single worker slot, last-seen timestamp and loaded model identity |
+| Table        | Main contents                                                                                                                                              |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jobs`       | Job ID, token hash, creation/expiry timestamps, source dimensions, state, revisions, attempt/deadline, saved parameters, error/warnings and model identity |
+| `artifacts`  | Job ID, artifact kind/version, opaque storage key, byte length and SHA-256 digest                                                                          |
+| `admissions` | Hashed client identity and admission timestamp used for the rolling one-hour limit                                                                         |
+| `worker`     | Single worker slot, last-seen timestamp and loaded model identity                                                                                          |
 
 The artifact table uses `(job, kind, version)` as its primary key, and each storage key is unique. Artifact rows reference jobs with `ON DELETE CASCADE`. The schema has indexes for queue order, expiry and admission timestamps.
 
@@ -37,17 +37,17 @@ The database is local SQLite, not a network database. SQLite connections enable 
 
 The main states are:
 
-| State | Meaning |
-| --- | --- |
-| `uploaded` | Source image accepted and stored |
-| `segment_queued` | Segmentation requested and waiting for worker |
-| `segment_running` | Worker owns the current segmentation attempt |
-| `review` | Label mask and color preview committed; human review is required |
-| `geometry_queued` | Review confirmed and geometry job waiting for worker |
-| `geometry_running` | Worker owns the current geometry attempt |
-| `completed` | GLB and OBJ artifacts committed |
-| `failed` | Processing attempt failed or was interrupted |
-| `expired` | State value allowed by the schema; normal expiry checks use `expires_at` and return 410 |
+| State              | Meaning                                                                                 |
+| ------------------ | --------------------------------------------------------------------------------------- |
+| `uploaded`         | Source image accepted and stored                                                        |
+| `segment_queued`   | Segmentation requested and waiting for worker                                           |
+| `segment_running`  | Worker owns the current segmentation attempt                                            |
+| `review`           | Label mask and color preview committed; human review is required                        |
+| `geometry_queued`  | Review confirmed and geometry job waiting for worker                                    |
+| `geometry_running` | Worker owns the current geometry attempt                                                |
+| `completed`        | GLB and OBJ artifacts committed                                                         |
+| `failed`           | Processing attempt failed or was interrupted                                            |
+| `expired`          | State value allowed by the schema; normal expiry checks use `expires_at` and return 410 |
 
 The worker claims the oldest unexpired queued job, ordered by creation time and ID. It assigns a random attempt identifier and a deadline bounded by both `FP_DEADLINE` and the job expiry time.
 
@@ -71,16 +71,16 @@ The frontend stores the ID/token pair in React state. The root README tells user
 
 The defaults in `backend/config.py` are:
 
-| Setting | Default | Meaning |
-| --- | ---: | --- |
-| `FP_TTL` | 86,400 seconds | Job lifetime (24 hours) |
-| `FP_DEADLINE` | 300 seconds | Maximum stage attempt duration |
-| `FP_PIXELS` | 4,000,000 | Maximum decoded image pixels |
-| `FP_SIDE` | 8,192 px | Maximum image dimension on either side |
-| `FP_MAX_JOBS` | 128 | Maximum number of stored job records |
-| `FP_PER_HOUR` | 12 | Admissions per client identity per rolling hour |
+| Setting         |           Default | Meaning                                               |
+| --------------- | ----------------: | ----------------------------------------------------- |
+| `FP_TTL`        |    86,400 seconds | Job lifetime (24 hours)                               |
+| `FP_DEADLINE`   |       300 seconds | Maximum stage attempt duration                        |
+| `FP_PIXELS`     |         4,000,000 | Maximum decoded image pixels                          |
+| `FP_SIDE`       |          8,192 px | Maximum image dimension on either side                |
+| `FP_MAX_JOBS`   |               128 | Maximum number of stored job records                  |
+| `FP_PER_HOUR`   |               100 | Admissions per client identity per rolling hour       |
 | `FP_FREE_BYTES` | 268,435,456 bytes | Minimum free space reserved on the storage filesystem |
-| `FP_FILE_BYTES` | 16,777,216 bytes | Maximum uploaded source file size (16 MiB) |
+| `FP_FILE_BYTES` |  16,777,216 bytes | Maximum uploaded source file size (16 MiB)            |
 
 The API also allows at most two simultaneous upload handlers through a bounded semaphore. Geometry command JSON is limited to 8 KiB. The client identity is derived from the direct peer; when the direct peer is the private `web` service, the API accepts the `X-FP-Client-ID` header that Caddy replaces on the local request chain.
 
@@ -96,7 +96,6 @@ Artifacts use generated opaque names rather than user-supplied filenames. The st
 4. Computes SHA-256 and records the byte length.
 5. Renames the temporary file to its final opaque key and `fsync`s the directory.
 6. Registers the artifact metadata in SQLite as part of the successful state transition.
-
 
 ```mermaid
 flowchart TD
@@ -125,7 +124,6 @@ The maintenance snapshot copies a consistent SQLite view and referenced artifact
 
 There is no application-installed cleanup scheduler. Expired records continue to count against the job cap until cleanup is run. See [Operations](OPERATIONS.md) for the host scripts and encrypted backup flow.
 
-
 ### Snapshot and cleanup flow
 
 ```mermaid
@@ -149,5 +147,5 @@ The host backup wrapper adds `tar.gz` packaging and `age` encryption after the P
 ## Related documentation
 
 - [API reference](API_REFERENCE.md)
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](architecture.md)
 - [Operations](OPERATIONS.md)

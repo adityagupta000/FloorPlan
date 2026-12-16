@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
+import { createAssemblyCameraTour, sampleAssemblyCameraTour } from "./assembly-camera";
+import { createStudioLighting } from "./viewer-lighting";
 import {
   ASSEMBLY_PARTICLE_FADE_IN_SECONDS,
+  advanceAssemblyTime,
   ASSEMBLY_ROLE,
   ASSEMBLY_SURFACE_FADE_SECONDS,
   assemblyParticleVisibility,
   assemblyFragmentColor,
   assemblyRoleFromValue,
   assemblyProgress,
+  updateAssemblySurface,
   assemblySurfaceProgress,
   buildAssemblyTargets,
   createAssemblyParticleMaterial,
@@ -226,7 +230,7 @@ test("fades particles in when they start and reveals source meshes after settlin
   );
 });
 
-test("keeps the rolling-to-climb trajectory continuous at 240 Hz", (context) => {
+test("keeps the eased flight continuous at 240 Hz", (context) => {
   const root = new THREE.Group();
   const floor = new THREE.Mesh(new THREE.BoxGeometry(4, 0.1, 3));
   floor.name = "floor";
@@ -341,4 +345,144 @@ test("uses instance colors without requiring missing vertex colors", () => {
   );
   material.dispose();
   mesh.geometry.dispose();
+});
+
+
+test("lands every role exactly on its sampled surface, including the floor underside", () => {
+  const root = new THREE.Group();
+  for (const [index, name] of ["floor", "wall", "door", "window"].entries()) {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, name === "floor" ? 0.1 : 2, 0.2));
+    mesh.name = name;
+    mesh.position.set(index, index * 0.5, 0);
+    root.add(mesh);
+  }
+  const targets = buildAssemblyTargets(root, 750, 42);
+  const scratch = createAssemblyPoseScratch();
+  for (let i = 0; i < targets.count; i++) {
+    updateAssemblyParticlePose(targets, i, targets.duration, 1, scratch);
+    assert.ok(scratch.position.distanceTo(new THREE.Vector3().fromArray(targets.targets, i * 3)) < 1e-6);
+    assert.ok(scratch.quaternion.angleTo(new THREE.Quaternion()) < 1e-6);
+  }
+});
+
+test("finishes each structural chapter before beginning the next", () => {
+  const root = new THREE.Group();
+  for (const name of ["floor", "wall", "door", "window"]) {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(4, name === "floor" ? 0.1 : 2.4, 3));
+    mesh.name = name;
+    root.add(mesh);
+  }
+  const targets = buildAssemblyTargets(root, 750, 19);
+  const first = new Map<number, number>();
+  const last = new Map<number, number>();
+  for (let i = 0; i < targets.count; i++) {
+    const role = targets.roles[i];
+    first.set(role, Math.min(first.get(role) ?? Infinity, targets.delays[i]));
+    last.set(role, Math.max(last.get(role) ?? 0, targets.delays[i] + targets.durations[i] + ASSEMBLY_SURFACE_FADE_SECONDS));
+  }
+  assert.ok(last.get(ASSEMBLY_ROLE.floor)! < first.get(ASSEMBLY_ROLE.wall)!);
+  assert.ok(last.get(ASSEMBLY_ROLE.wall)! < first.get(ASSEMBLY_ROLE.door)!);
+  assert.ok(last.get(ASSEMBLY_ROLE.wall)! < first.get(ASSEMBLY_ROLE.window)!);
+});
+
+test("playback pauses, changes speed, and limits jumps after a stalled frame", () => {
+  assert.equal(advanceAssemblyTime(2, 0.05, 1, true), 2);
+  assert.equal(advanceAssemblyTime(2, 0.05, 0.5, false), 2.025);
+  assert.equal(advanceAssemblyTime(2, 0.05, 1.5, false), 2.075);
+  assert.equal(advanceAssemblyTime(2, 15, 1, false), 2.1);
+  assert.equal(advanceAssemblyTime(2, -1, 1, false), 2);
+  let slowFrames = 0, fastFrames = 0;
+  for (let i = 0; i < 30; i++) slowFrames = advanceAssemblyTime(slowFrames, 1 / 30, 1, false);
+  for (let i = 0; i < 144; i++) fastFrames = advanceAssemblyTime(fastFrames, 1 / 144, 1, false);
+  assert.ok(Math.abs(slowFrames - fastFrames) < 1e-12);
+});
+
+
+test("studio lighting adds no shadow caster or ground plane", () => {
+  const bounds = new THREE.Box3(new THREE.Vector3(10, 0, 20), new THREE.Vector3(18, 3, 27));
+  const { studio, key } = createStudioLighting(bounds);
+  assert.ok(key.intensity > 0);
+  assert.ok(studio.children.every((child) => !child.castShadow && !child.receiveShadow));
+  assert.ok(studio.children.every((child) => !(child instanceof THREE.Mesh)));
+});
+
+test("camera tour preserves its starting pose and ends centered without changing zoom", () => {
+  const bounds = new THREE.Box3(new THREE.Vector3(10, 0, -8), new THREE.Vector3(16, 3, -2));
+  const target = new THREE.Vector3(11, 1, -3);
+  const start = new THREE.Vector3(20, 10, 8);
+  const tour = createAssemblyCameraTour(start, target, bounds);
+  sampleAssemblyCameraTour(tour, 0);
+  assert.ok(tour.position.distanceTo(start) < 1e-12);
+  assert.ok(tour.target.distanceTo(target) < 1e-12);
+  const radius = start.distanceTo(target);
+  for (let frame = 0; frame <= 1440; frame++) {
+    sampleAssemblyCameraTour(tour, frame / 1440);
+    assert.ok(Math.abs(tour.position.distanceTo(tour.target) - radius) < 1e-10);
+    assert.ok(tour.position.y > tour.target.y);
+  }
+  assert.ok(tour.target.distanceTo(bounds.getCenter(new THREE.Vector3())) < 1e-12);
+  const end = tour.position.clone();
+  sampleAssemblyCameraTour(tour, 2);
+  assert.ok(tour.position.distanceTo(end) < 1e-12);
+});
+
+test("camera tour eases to rest and sampling is independent of frame history", () => {
+  const bounds = new THREE.Box3(new THREE.Vector3(-2, 0, -2), new THREE.Vector3(2, 3, 2));
+  const tour = createAssemblyCameraTour(new THREE.Vector3(8, 9, 10), new THREE.Vector3(0, 1.5, 0), bounds);
+  const first = sampleAssemblyCameraTour(tour, 0).position.clone();
+  const early = sampleAssemblyCameraTour(tour, 0.0001).position.clone();
+  assert.ok(early.distanceTo(first) < 1e-8);
+  const late = sampleAssemblyCameraTour(tour, 0.9999).position.clone();
+  const last = sampleAssemblyCameraTour(tour, 1).position.clone();
+  assert.ok(last.distanceTo(late) < 1e-8);
+  const middle = sampleAssemblyCameraTour(tour, 0.5).position.clone();
+  sampleAssemblyCameraTour(tour, 0.1);
+  sampleAssemblyCameraTour(tour, 0.9);
+  assert.ok(sampleAssemblyCameraTour(tour, 0.5).position.distanceTo(middle) < 1e-12);
+});
+
+
+test("scrubbing backward restores surface clipping, opacity, and visibility after completion", () => {
+  const material = new THREE.MeshStandardMaterial();
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 3, 0.1), material);
+  const surface = { plane: new THREE.Plane(new THREE.Vector3(0, -1, 0), 0), min: 0, max: 3 };
+  const sample = (time: number) => {
+    updateAssemblySurface(mesh, surface, time, 2, 5, 0.1);
+    return [mesh.visible, material.opacity, material.transparent, material.depthWrite, surface.plane.constant];
+  };
+  const mid = sample(2.3);
+  sample(6);
+  // Natural completion restores the opaque, unclipped model.
+  material.clippingPlanes = [];
+  material.opacity = 1;
+  material.transparent = false;
+  material.depthWrite = true;
+  assert.deepEqual(sample(2.3), mid);
+  assert.equal(material.clippingPlanes?.[0], surface.plane);
+  assert.equal(sample(0)[0], false);
+  assert.equal(sample(6)[0], true);
+  assert.deepEqual(sample(2.3), mid);
+  material.dispose();
+  mesh.geometry.dispose();
+});
+
+test("fragment poses and visibility are reproducible when seeking out of order", () => {
+  const root = new THREE.Group();
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 2));
+  mesh.name = "wall";
+  root.add(mesh);
+  const targets = buildAssemblyTargets(root, 300, 19);
+  const scratch = createAssemblyPoseScratch();
+  const sample = (time: number) => {
+    const visibility = assemblyParticleVisibility(time, targets.delays[0],
+      assemblySurfaceProgress(time, targets.delays[0] + targets.durations[0] + 0.25));
+    updateAssemblyParticlePose(targets, 0, time, visibility, scratch);
+    return [...scratch.position.toArray(), ...scratch.quaternion.toArray(), ...scratch.scale.toArray()];
+  };
+  const mid = sample(targets.delays[0] + targets.durations[0] / 2);
+  sample(targets.duration);
+  sample(0);
+  assert.deepEqual(sample(targets.delays[0] + targets.durations[0] / 2), mid);
+  mesh.geometry.dispose();
+  (mesh.material as THREE.Material).dispose();
 });

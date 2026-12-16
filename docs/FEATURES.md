@@ -19,7 +19,6 @@ The application presents a four-step process:
 
 The step indicator is a UI summary of the current job state. The backend job state and saved mask revision remain authoritative.
 
-
 ```mermaid
 flowchart TD
     A["Choose PNG or JPEG"] --> B["Upload source image"]
@@ -86,7 +85,7 @@ After the geometry job completes, the browser loads the GLB artifact into the Th
 
 The viewer adds semantic door/window indicators from the current hosted-opening data. The opening selector is available in the front view when hosted openings exist.
 
-The preview can be opened in fullscreen. The viewer also includes an optional particle/cube assembly reveal. It samples points across model surfaces, uses instanced cubes, and caps the count at 2,500. The effect is a presentation animation; it does not modify the saved GLB/OBJ geometry. It is skipped when the browser requests reduced motion. A **skip reveal** control is available while the reveal is active.
+The preview can be opened in fullscreen. The viewer animates the floor, walls, doors and windows assembling with surface particles. A timeline slider can seek backward or forward, and controls can pause, resume, replay or skip the animation. The camera moves around the model during assembly; dragging takes camera control, which remains available after completion. Reduced-motion preference skips the reveal. This presentation does not modify the saved GLB/OBJ geometry. The viewer does not cast model or ground shadows.
 
 The completed job offers downloads for both GLB and OBJ. If WebGL rendering is unavailable, the frontend provides a message that the file can still be downloaded; the backend download routes remain separate from the viewer.
 
@@ -111,11 +110,11 @@ The current implementation does not provide:
 - Collaborative editing or multiple concurrent reviewers for one job.
 - Structural analysis, building-code checks, construction documentation or a guarantee of measured building accuracy.
 
-The recorded staging HTTPS UI is currently blocked by its Content Security Policy, even though the API path was separately exercised. See [Testing and current status](TESTING_AND_STATUS.md).
+The original staging HTTPS hydration issue was corrected with a nonce-based Content Security Policy; full trained-model browser qualification is still outstanding. See [Testing and current status](TESTING_AND_STATUS.md).
 
 ## Related documentation
 
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](architecture.md)
 - [API reference](API_REFERENCE.md)
 - [Geometry and measurements](GEOMETRY_AND_MEASUREMENTS.md)
 - [Jobs and storage](JOBS_AND_STORAGE.md)

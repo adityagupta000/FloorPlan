@@ -96,7 +96,7 @@ The worker verifies the SHA-256 before loading the state dictionary. Do not rely
 | `FP_PIXELS` | `4000000` | Maximum decoded image pixels |
 | `FP_SIDE` | `8192` | Maximum source image dimension |
 | `FP_MAX_JOBS` | `128` | Maximum stored jobs |
-| `FP_PER_HOUR` | `12` | Admissions per client identity in one hour |
+| `FP_PER_HOUR` | `100` | Admissions per client identity in one hour |
 | `FP_FREE_BYTES` | `268435456` | Minimum filesystem free-space reserve |
 | `FP_FILE_BYTES` | `16777216` | Maximum uploaded file size in bytes |
 
@@ -125,13 +125,13 @@ The Caddy configuration:
 - Redirects `http://localhost` to `https://localhost`.
 - Uses Caddy's internal certificate authority for the localhost site.
 - Limits request bodies to 17 MB.
-- Adds HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and a Content Security Policy.
+- Adds HSTS, `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy`. Next.js sets a per-request nonce-based Content Security Policy.
 - Removes the `Server` response header.
 - Replaces any incoming `X-FP-Client-ID` with the socket peer host before proxying to the web service.
 
 The Caddy site binds only to loopback ports through Compose. This is a local staging path, not a public-domain HTTPS setup.
 
-**Known staging UI issue:** `ops/STATUS.md` records that the current Caddy policy's `script-src 'self'` blocks inline Next.js scripts, leading to React error #412 and an unhydrated UI with upload disabled. The API path was tested separately, but the HTTPS browser UI was not usable in the recorded staging run. Do not treat successful API calls as proof that the full browser flow works behind this Caddy policy.
+The December 15 staging handoff recorded a browser hydration failure caused by Caddy's former Content Security Policy. The current configuration moves that policy to `frontend/proxy.ts`; the subsequent header and hydration checks in `ops/STATUS.md` passed. Those checks do not qualify arbitrary production ingress.
 
 ## Security boundaries
 
@@ -225,13 +225,13 @@ The host wrapper and backup wrapper serialize through `/var/lock/floorplan3d-mai
 
 ## Deployment status
 
-The source handoff in `ops/STATUS.md` records a Phase 5 staging disposition of **HOLD** dated 2026-12-15. The staged API completed one real sample through upload, segmentation, review-state retrieval, geometry and protected GLB/OBJ downloads. The recorded HTTPS browser UI remained blocked by the CSP issue described above.
+The source handoff in `ops/STATUS.md` records a Phase 5 staging disposition of **HOLD** dated 2026-12-15. The staged API completed one real sample through upload, segmentation, review-state retrieval, geometry and protected GLB/OBJ downloads. The later CSP correction passed header and browser hydration checks.
 
 The handoff states that public ingress, proxy-chain security, rate limits, certificate renewal, host scheduling/alerts and production behavior remain unverified. No production deployment, public exposure, release, cutover or PR creation was performed in the recorded work. See [Testing and current status](TESTING_AND_STATUS.md) for the dated evidence and remaining gates.
 
 ## Related documentation
 
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](architecture.md)
 - [Jobs and storage](JOBS_AND_STORAGE.md)
 - [Model and inference](MODEL_AND_INFERENCE.md)
 - [Testing and current status](TESTING_AND_STATUS.md)

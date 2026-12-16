@@ -12,6 +12,7 @@ import {
 } from "@/lib/jobs";
 import { Review, ReviewValues } from "./workflow/review";
 import { Model3DViewer } from "./model-3d-viewer";
+import { StudioUpload } from "./workflow/studio-upload";
 import { StepIndicator } from "./workflow/step-indicator";
 export type WorkflowStep = 1 | 2 | 3 | 4;
 export function ProcessingWorkflow() {
@@ -27,7 +28,6 @@ export function ProcessingWorkflow() {
     [openingCache, setOpeningCache] = useState<OpeningCache | null>(null);
   const [downloadError, setDownloadError] = useState("");
   const generation = useRef(0);
-  const fileInput = useRef<HTMLInputElement>(null);
   const pending = Boolean(job && /_(queued|running)$/.test(job.state));
   useEffect(() => {
     if (!session || !pending) return;
@@ -86,14 +86,16 @@ export function ProcessingWorkflow() {
         url = URL.createObjectURL(blob);
         (completed ? setMesh : setSource)(url);
       }
-    })().catch((e) => {
-      if (!abort.signal.aborted) {
-        if (completed) setMeshLoading(false);
-        setError(e.message);
-      }
-    }).finally(() => {
-      if (!abort.signal.aborted && completed) setMeshLoading(false);
-    });
+    })()
+      .catch((e) => {
+        if (!abort.signal.aborted) {
+          if (completed) setMeshLoading(false);
+          setError(e.message);
+        }
+      })
+      .finally(() => {
+        if (!abort.signal.aborted && completed) setMeshLoading(false);
+      });
     return () => {
       abort.abort();
       if (url) URL.revokeObjectURL(url);
@@ -151,10 +153,21 @@ export function ProcessingWorkflow() {
     setOpeningCache(null);
     setBusy(false);
   }
+  function selectFile(next: File | null) {
+    if (next && !["image/png", "image/jpeg"].includes(next.type)) {
+      setError("Please choose a PNG or JPEG floor plan.");
+      return;
+    }
+    if (next && next.size > 16 * 1024 * 1024) {
+      setError("This image is too large. Please choose a file under 16 MiB.");
+      return;
+    }
+    setFile(next);
+    setError("");
+  }
   function chooseAnother() {
     setError("");
     setFile(null);
-    if (fileInput.current) fileInput.current.value = "";
   }
   async function action(
     stage: "upload" | "segment" | "geometry",
@@ -240,48 +253,44 @@ export function ProcessingWorkflow() {
           (job?.state === "review" ? " workspace-shell-review" : "")
         }
       >
+        <div className="studio-intro">
+          <div>
+            <p className="studio-eyebrow">
+              <span /> YOUR SPATIAL STUDIO
+            </p>
+            <h1>
+              {!job ? (
+                <>
+                  Every space starts
+                  <br />
+                  with <em>a few lines.</em>
+                </>
+              ) : completed ? (
+                <>
+                  A new point of <em>view.</em>
+                </>
+              ) : (
+                <>
+                  Your space, <em>taking shape.</em>
+                </>
+              )}
+            </h1>
+          </div>
+          <p className="studio-intro-description">
+            {!job
+              ? "From a flat drawing to a space you can explore. Upload, refine, and see your plan in a whole new dimension."
+              : "Take it one detail at a time. Review your plan, refine the dimensions, and make the space your own."}
+          </p>
+        </div>
         <StepIndicator currentStep={step} />
-        <div className="work-panel">
+        <div className={"work-panel" + (!job ? " upload-panel" : "")}>
           {!job && (
-            <>
-              <div className="workspace-intro">
-                <h1>Upload a floor plan</h1>
-                <p>
-                  Turn a 2D plan into a reviewable 3D model you can inspect and
-                  download.
-                </p>
-              </div>
-              <p className="file-guidance" id="file-guidance">
-                PNG or JPEG · Up to 16 MiB
-              </p>
-              <div className="upload-controls">
-                <input
-                  ref={fileInput}
-                  className="sr-only"
-                  id="floor-plan-file"
-                  aria-label="Floor plan image"
-                  aria-describedby="file-guidance file-name"
-                  type="file"
-                  accept="image/png,image/jpeg"
-                  onChange={(e) => {
-                    setFile(e.target.files?.[0] || null);
-                    setError("");
-                  }}
-                />
-                <label className="file-picker" htmlFor="floor-plan-file">
-                  {file ? "Replace file" : "Choose file"}
-                </label>
-                <p id="file-name" className="file-name" title={file?.name}>
-                  {file?.name || "No file selected"}
-                </p>
-                <button
-                  disabled={!file || busy}
-                  onClick={() => action("upload")}
-                >
-                  Upload plan
-                </button>
-              </div>
-            </>
+            <StudioUpload
+              file={file}
+              busy={busy}
+              onFile={selectFile}
+              onUpload={() => action("upload")}
+            />
           )}
           {job?.state === "uploaded" && (
             <>
@@ -298,7 +307,23 @@ export function ProcessingWorkflow() {
               </button>
             </>
           )}
-          {pending && <p role="status">{job?.state.replaceAll("_", " ")}…</p>}
+          {pending && (
+            <div className="processing-state" role="status">
+              <span className="processing-orbit" aria-hidden="true" />
+              <div>
+                <p className="studio-eyebrow">WORK IN PROGRESS</p>
+                <h2>
+                  {job?.state.startsWith("geometry")
+                    ? "Giving your plan depth"
+                    : "Reading between the lines"}
+                </h2>
+                <p>
+                  {job?.state.replaceAll("_", " ")}… You can leave this view
+                  open while we work.
+                </p>
+              </div>
+            </div>
+          )}
           {job?.state === "review" && session && (
             <Review
               job={job}
@@ -376,11 +401,7 @@ export function ProcessingWorkflow() {
                 </p>
               </div>
               <div className="result-reset">
-                <button
-                  disabled={busy}
-                  className="secondary"
-                  onClick={reset}
-                >
+                <button disabled={busy} className="secondary" onClick={reset}>
                   Start over
                 </button>
               </div>

@@ -1,28 +1,28 @@
-"use client"
+"use client";
 
-import { Check, Upload, Cpu, Box, Download } from "lucide-react"
-import { cn } from "@/lib/utils"
-import type { WorkflowStep } from "@/components/processing-workflow"
+import { Check, Upload, Cpu, Box, Download } from "lucide-react";
+import { cn } from "@/lib/utils";
+import type { WorkflowStep } from "@/components/processing-workflow";
 
 interface StepIndicatorProps {
-  currentStep: WorkflowStep
+  currentStep: WorkflowStep;
 }
 
 const steps = [
-  { number: 1, label: "Upload", icon: Upload },
-  { number: 2, label: "Segment", icon: Cpu },
-  { number: 3, label: "Generate", icon: Box },
-  { number: 4, label: "Download", icon: Download },
-]
+  { number: 1, label: "Add your plan", icon: Upload },
+  { number: 2, label: "Find the structure", icon: Cpu },
+  { number: 3, label: "Refine & build", icon: Box },
+  { number: 4, label: "Explore & export", icon: Download },
+];
 
 export function StepIndicator({ currentStep }: StepIndicatorProps) {
   return (
     <nav aria-label="Conversion progress" className="workflow-progress">
       <ol>
         {steps.map((step, index) => {
-          const isCompleted = currentStep > step.number
-          const isCurrent = currentStep === step.number
-          const Icon = step.icon
+          const isCompleted = currentStep > step.number;
+          const isCurrent = currentStep === step.number;
+          const Icon = step.icon;
 
           return (
             <li key={step.number} aria-current={isCurrent ? "step" : undefined}>
@@ -34,7 +34,11 @@ export function StepIndicator({ currentStep }: StepIndicatorProps) {
                     isCurrent && "is-current",
                   )}
                 >
-                  {isCompleted ? <Check className="w-5 h-5" /> : <Icon className="w-5 h-5" />}
+                  {isCompleted ? (
+                    <Check className="w-5 h-5" />
+                  ) : (
+                    <Icon className="w-5 h-5" />
+                  )}
                 </div>
                 <span
                   className={cn(
@@ -42,6 +46,7 @@ export function StepIndicator({ currentStep }: StepIndicatorProps) {
                     isCurrent && "is-current",
                   )}
                 >
+                  <small className="step-number">0{step.number}</small>
                   {step.label}
                 </span>
               </div>
@@ -56,9 +61,9 @@ export function StepIndicator({ currentStep }: StepIndicatorProps) {
                 />
               )}
             </li>
-          )
+          );
         })}
       </ol>
     </nav>
-  )
+  );
 }

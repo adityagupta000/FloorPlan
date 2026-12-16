@@ -9,6 +9,6 @@ CMD ["waitress-serve","--listen=0.0.0.0:5000","--threads=4","--max-request-body-
 
 FROM api AS worker
 USER root
-RUN pip install --no-cache-dir torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir --timeout 180 --retries 8 torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
 USER floorplan
 CMD ["python","-m","backend.worker"]

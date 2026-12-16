@@ -93,7 +93,7 @@ def main():
                         buffer=picture("JPEG").getvalue(),
                     )
                 )
-                page.get_by_role("button", name="Upload plan").click()
+                page.get_by_role("button", name="Bring your plan into the studio").click()
                 page.get_by_role("button", name="Run segmentation").click()
                 page.get_by_label("Tool").select_option("brush")
                 page.get_by_label("Brush class").select_option("2")
@@ -328,7 +328,7 @@ def main():
                         buffer=picture("JPEG").getvalue(),
                     )
                 )
-                page.get_by_role("button", name="Upload plan").click()
+                page.get_by_role("button", name="Bring your plan into the studio").click()
                 page.get_by_role("button", name="Run segmentation").click()
                 page.get_by_role(
                     "button", name="Confirm review and generate"
@@ -343,7 +343,7 @@ def main():
                 )
                 page.get_by_role("button", name="Start over").click()
                 expect(
-                    page.get_by_role("button", name="Upload plan")
+                    page.get_by_role("button", name="Bring your plan into the studio")
                 ).to_be_disabled()
 
                 page.get_by_label("Floor plan image").set_input_files(
@@ -353,7 +353,7 @@ def main():
                         buffer=picture("JPEG").getvalue(),
                     )
                 )
-                page.get_by_role("button", name="Upload plan").click()
+                page.get_by_role("button", name="Bring your plan into the studio").click()
                 page.get_by_role("button", name="Run segmentation").click()
                 page.get_by_role(
                     "button", name="Confirm review and generate"

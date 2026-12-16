@@ -44,13 +44,13 @@ python -m training.xml_to_mask \
 
 The destination must be new and outside the source dataset directory. The builder writes:
 
-| Output | Contents |
-| --- | --- |
-| `images/{split}/{group}/...png` | RGB image files |
-| `masks/{split}/{group}/..._mask.png` | One-channel class-ID masks |
-| `annotations/{group}/annotation.xml` | Converted polygon annotations |
-| `manifest.jsonl` | Per-image paths, split/group IDs, hashes, dimensions and label audit fields |
-| `audit.json` | Group/image totals, split-list hashes, class histograms and near-duplicate candidates |
+| Output                               | Contents                                                                              |
+| ------------------------------------ | ------------------------------------------------------------------------------------- |
+| `images/{split}/{group}/...png`      | RGB image files                                                                       |
+| `masks/{split}/{group}/..._mask.png` | One-channel class-ID masks                                                            |
+| `annotations/{group}/annotation.xml` | Converted polygon annotations                                                         |
+| `manifest.jsonl`                     | Per-image paths, split/group IDs, hashes, dimensions and label audit fields           |
+| `audit.json`                         | Group/image totals, split-list hashes, class histograms and near-duplicate candidates |
 
 The generated mask uses class IDs from `backend.images.NAMES`. Wall annotations are rasterized with a four-pixel outline before polygon fill. Class layers are applied in the order floor, wall, door and window, so later classes take precedence where annotations overlap. Door/window connected components smaller than 25 pixels are removed and their counts/pixel totals are recorded in the manifest.
 
@@ -88,26 +88,26 @@ python -m training.train_old /work/dataset-v1/manifest.jsonl /work/new-training-
 
 Optional arguments:
 
-| Argument | Default | Behavior |
-| --- | ---: | --- |
-| `--seed` | 42 | Seeds Python, NumPy and Torch |
-| `--epochs` | 50 | Maximum number of training epochs |
-| `--imagenet` | off | Initialize the ResNet50 encoder from torchvision ImageNet weights; may download weights |
+| Argument     | Default | Behavior                                                                                |
+| ------------ | ------: | --------------------------------------------------------------------------------------- |
+| `--seed`     |      42 | Seeds Python, NumPy and Torch                                                           |
+| `--epochs`   |      50 | Maximum number of training epochs                                                       |
+| `--imagenet` |     off | Initialize the ResNet50 encoder from torchvision ImageNet weights; may download weights |
 
 The current script uses 512 x 512 `stretch` preprocessing. Training augmentation applies synchronized horizontal and vertical flips and a random rotation to image and mask; image-only color jitter is also applied. The active training configuration is:
 
-| Setting | Value in the script |
-| --- | --- |
-| Batch size | 4 |
-| Data-loader workers | 4 |
-| Maximum epochs | 50 by default; configurable with `--epochs` |
-| Seed | 42 by default; configurable with `--seed` |
-| Class weights (IDs 0–4) | `[0.5, 3.0, 3.5, 5.0, 1.0]` |
-| Objective | Weighted cross-entropy + Dice + `0.2 ×` boundary loss + `0.3 ×` window-class loss |
-| Optimizer | AdamW, learning rate `1e-4`, weight decay `1e-4` |
-| Scheduler | `ReduceLROnPlateau`, factor `0.5`, patience `3` |
-| Early stopping | Validation Dice, patience `10` |
-| Gradient clipping | Maximum gradient norm `1.0` |
+| Setting                 | Value in the script                                                               |
+| ----------------------- | --------------------------------------------------------------------------------- |
+| Batch size              | 4                                                                                 |
+| Data-loader workers     | 4                                                                                 |
+| Maximum epochs          | 50 by default; configurable with `--epochs`                                       |
+| Seed                    | 42 by default; configurable with `--seed`                                         |
+| Class weights (IDs 0–4) | `[0.5, 3.0, 3.5, 5.0, 1.0]`                                                       |
+| Objective               | Weighted cross-entropy + Dice + `0.2 ×` boundary loss + `0.3 ×` window-class loss |
+| Optimizer               | AdamW, learning rate `1e-4`, weight decay `1e-4`                                  |
+| Scheduler               | `ReduceLROnPlateau`, factor `0.5`, patience `3`                                   |
+| Early stopping          | Validation Dice, patience `10`                                                    |
+| Gradient clipping       | Maximum gradient norm `1.0`                                                       |
 
 The file also defines a `FocalLoss` class, but the active training loop uses weighted cross-entropy as its criterion; the focal-loss class is not used by that loop. The best checkpoint is saved by validation Dice score.
 
@@ -139,11 +139,11 @@ The supported split choices are `val`, `test` and `holdout`; the default is `val
 `training/compare.py` evaluates four candidate inference configurations on the validation split:
 
 | Candidate | Preprocessing | Rotation passes |
-| --- | --- | ---: |
-| 1 | `stretch` | 1 |
-| 2 | `stretch` | 4 |
-| 3 | `fit` | 1 |
-| 4 | `fit` | 4 |
+| --------- | ------------- | --------------: |
+| 1         | `stretch`     |               1 |
+| 2         | `stretch`     |               4 |
+| 3         | `fit`         |               1 |
+| 4         | `fit`         |               4 |
 
 Example:
 

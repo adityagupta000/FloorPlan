@@ -18,7 +18,7 @@ from shapely import (
 from shapely.geometry import LineString, Polygon
 from shapely.ops import polygonize, transform as transform_geometry
 from .images import Problem, read_mask, validate_labels
-from .regularize import PlanShapes, regularize_labels
+from .regularize import PlanShapes, regularize_labels, smooth_complex_plan
 from .measurements import (
     DEFAULT_VERTICAL_DIMENSIONS,
     ESTIMATED_LONGEST_SIDE_M,
@@ -859,11 +859,21 @@ def plan_shapes(labels, regularize=True):
             logger.info("regularized %s", result.report)
             return result.shapes
         logger.info("regularize_declined %s", report)
-    return fit_boundaries(labels, footprints(labels))
+    original = footprints(labels)
+    if regularize:
+        try:
+            smoothed = smooth_complex_plan(labels, original)
+            if smoothed is not None:
+                logger.info("regularized_complex %s", smoothed.report)
+                return smoothed.shapes
+        except Exception:
+            logger.exception("complex_regularize_failed")
+    return fit_boundaries(labels, original)
 
 
 def _hosted_openings(shapes, mask_revision):
     hosted = []
+    claimed_faces = []
     for cls in (2, 3):
         kind = "door" if cls == 2 else "window"
         parts = sorted(
@@ -877,11 +887,21 @@ def _hosted_openings(shapes, mask_revision):
         for opening in parts:
             if not host_ends(opening, shapes[1]):
                 continue
-            faces, axis, width_px = (
-                _trusted_opening_faces(opening)
-                if getattr(shapes, "trusted_openings", False)
-                else _opening_wall_face_geometry(opening, shapes[1])
-            )
+            try:
+                faces, axis, width_px = (
+                    _trusted_opening_faces(opening)
+                    if getattr(shapes, "trusted_openings", False)
+                    else _opening_wall_face_geometry(opening, shapes[1])
+                )
+            except Problem as problem:
+                if problem.code != "opening_host_faces_unresolved":
+                    raise
+                logger.warning("opening_host_faces_unresolved: skipping opening %s", opening.bounds)
+                continue
+            if any(faces.intersection(previous).area > 1e-8 for previous in claimed_faces):
+                logger.warning("overlapping_openings: skipping opening %s", opening.bounds)
+                continue
+            claimed_faces.append(faces)
             normal = np.asarray([-axis[1], axis[0]], dtype=float)
             depth_px = float(
                 np.ptp(np.asarray(faces.exterior.coords, dtype=float) @ normal)
@@ -948,16 +968,17 @@ def fitted_outline_from_shapes(shapes, mask_revision=1):
 
 def detached_openings_from_shapes(shapes, mask_revision):
     detached = []
+    hosted_ids = {opening["opening_id"] for opening in _hosted_openings(shapes, mask_revision)}
     for cls in (2, 3):
         kind = "door" if cls == 2 else "window"
         for opening in polygons(shapes[cls]):
-            if host_ends(opening, shapes[1]):
+            if opening.is_empty or opening.area <= 1e-8:
+                continue
+            identity = hashlib.sha256(kind.encode() + b":" + opening.wkb).hexdigest()[:20]
+            if f"r{mask_revision}-{kind}-{identity}" in hosted_ids:
                 continue
             center = np.asarray(opening.centroid.coords[0], dtype=float)
             min_x, min_y, max_x, max_y = opening.bounds
-            identity = hashlib.sha256(
-                kind.encode() + b":" + opening.wkb
-            ).hexdigest()[:20]
             detached.append(
                 dict(
                     opening_id=f"r{mask_revision}-{kind}-{identity}",

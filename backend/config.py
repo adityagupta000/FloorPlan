@@ -13,7 +13,7 @@ class Settings:
     pixels: int = 4_000_000
     side: int = 8192
     max_jobs: int = 128
-    per_hour: int = 12
+    per_hour: int = 100
     free_bytes: int = 256 * 1024 * 1024
     file_bytes: int = 16 * 1024 * 1024
 

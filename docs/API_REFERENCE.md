@@ -200,6 +200,6 @@ The table is illustrative, not a complete enumeration of every `Problem` code in
 
 ## Related documentation
 
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](architecture.md)
 - [Jobs and storage](JOBS_AND_STORAGE.md)
 - [Geometry and measurements](GEOMETRY_AND_MEASUREMENTS.md)
