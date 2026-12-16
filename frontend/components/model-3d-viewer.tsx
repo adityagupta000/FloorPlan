@@ -4,9 +4,14 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { createAssemblyCameraTour, sampleAssemblyCameraTour, type AssemblyCameraTour } from "@/lib/assembly-camera";
+import { createStudioLighting } from "@/lib/viewer-lighting";
 import { HostedOpening, Job, semanticPalette } from "@/lib/jobs";
 import {
   ASSEMBLY_SURFACE_FADE_SECONDS,
+  ASSEMBLY_CHAPTERS,
+  advanceAssemblyTime,
+  updateAssemblySurface,
   assemblyParticleVisibility,
   assemblyFragmentColor,
   assemblyRoleFromValue,
@@ -31,6 +36,8 @@ type Runtime = {
   box: THREE.Box3;
   reveal: AssemblyReveal | null;
   skipReveal: (() => void) | null;
+  replayReveal: (() => void) | null;
+  cameraTour: AssemblyCameraTour | null;
 };
 
 type AssemblyReveal = {
@@ -48,7 +55,9 @@ type AssemblyReveal = {
   qualityChanges: number;
   qualityLocked: boolean;
   previousFrame: number;
-  update: (now: number) => void;
+  completed: boolean;
+  seek: (progress: number) => void;
+  update: (now: number, seekFrame?: boolean) => void;
   finish: () => void;
   dispose: () => void;
 };
@@ -105,6 +114,8 @@ function applyPresentation(
   job: Job,
   dark: boolean,
 ) {
+  runtime.cameraTour = null;
+  node.dataset.cameraMotion = "manual";
   runtime.scene.background = new THREE.Color(
     dark ? semanticPalette.background.dark : semanticPalette.background.light,
   );
@@ -113,6 +124,7 @@ function applyPresentation(
   disposeObject(oldIndicators);
   runtime.indicators = createIndicators(openings, job, view);
   runtime.scene.add(runtime.indicators);
+  runtime.indicators.visible = !runtime.reveal || runtime.reveal.completed;
 
   const box = runtime.box;
   const center = box.getCenter(new THREE.Vector3());
@@ -207,10 +219,11 @@ function applyPresentation(
     controls = new OrbitControls(camera, runtime.renderer.domElement);
     controls.enableRotate = false;
   } else {
-    camera = new THREE.PerspectiveCamera(42, 1, radius / 1000, radius * 20);
+    const aspect = node.clientWidth / Math.max(node.clientHeight, 1);
+    camera = new THREE.PerspectiveCamera(42, aspect, radius / 1000, radius * 20);
     camera.position
       .copy(center)
-      .add(new THREE.Vector3(0.85, 0.9, 1).multiplyScalar(radius));
+      .add(new THREE.Vector3(0.85, 0.9, 1).multiplyScalar(radius * Math.max(1, 1 / aspect)));
     camera.lookAt(center);
     controls = new OrbitControls(camera, runtime.renderer.domElement);
     controls.enableRotate = true;
@@ -219,6 +232,9 @@ function applyPresentation(
   runtime.camera = camera;
   runtime.controls = controls;
   runtime.controls.enableDamping = true;
+  runtime.controls.dampingFactor = 0.08;
+  runtime.controls.rotateSpeed = 0.7;
+  runtime.controls.zoomSpeed = 0.8;
   runtime.controls.screenSpacePanning = true;
   runtime.controls.target.copy(cameraTarget);
   runtime.controls.update();
@@ -240,6 +256,12 @@ export function Model3DViewer({
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [revealPlaying, setRevealPlaying] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [timelineReady, setTimelineReady] = useState(false);
+  const [speed, setSpeed] = useState(1.25);
+  const [assemblyStatus, setAssemblyStatus] = useState({ progress: 0, elapsed: 0 });
+  const playback = useRef({ paused, speed });
+  playback.current = { paused, speed };
   const [view, setView] = useState<ViewMode>("perspective");
   const [dark, setDark] = useState(false);
   const [selectedOpening, setSelectedOpening] = useState(
@@ -292,6 +314,7 @@ export function Model3DViewer({
     setError("");
     setLoading(true);
     setRevealPlaying(false);
+    setTimelineReady(false);
 
     let renderer: THREE.WebGLRenderer;
     try {
@@ -303,8 +326,10 @@ export function Model3DViewer({
       );
       return;
     }
+    renderer.localClippingEnabled = true;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
     const viewportArea = node.clientWidth * node.clientHeight;
     const deviceMemory = (
       navigator as Navigator & { deviceMemory?: number }
@@ -323,20 +348,6 @@ export function Model3DViewer({
         ? semanticPalette.background.dark
         : semanticPalette.background.light,
     );
-    scene.add(
-      new THREE.HemisphereLight(
-        0xffffff,
-        presentation.current.dark ? 0x34404a : 0x9aa5ac,
-        1.4,
-      ),
-    );
-    const key = new THREE.DirectionalLight(0xffffff, 1.8);
-    key.position.set(6, 10, 8);
-    scene.add(key);
-    const fill = new THREE.DirectionalLight(0xffffff, 0.6);
-    fill.position.set(-8, 5, -6);
-    scene.add(fill);
-
     const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 10000);
     let controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -371,8 +382,18 @@ export function Model3DViewer({
       box: new THREE.Box3(),
       reveal: null,
       skipReveal: null,
+      replayReveal: null,
+      cameraTour: null,
     };
     runtimeRef.current = runtime;
+    // Capture before OrbitControls handles input, so the tour cannot fight a gesture.
+    const takeCameraControl = () => {
+      runtime.cameraTour = null;
+      node.dataset.cameraMotion = "manual";
+    };
+    renderer.domElement.addEventListener("pointerdown", takeCameraControl, true);
+    renderer.domElement.addEventListener("wheel", takeCameraControl, { capture: true, passive: true });
+    renderer.domElement.addEventListener("keydown", takeCameraControl, true);
 
     let active = true;
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -391,19 +412,23 @@ export function Model3DViewer({
           if (name.includes("window")) color = semanticPalette.window;
           else if (name.includes("door")) color = semanticPalette.door;
           else if (name.includes("floor")) color = semanticPalette.floor;
+          for (const material of [object.material].flat()) material.dispose();
           object.material = new THREE.MeshStandardMaterial({
             color,
-            roughness: name.includes("window") ? 0.62 : 0.82,
+            roughness: name.includes("window") ? 0.26 : name.includes("floor") ? 0.7 : 0.86,
             metalness: 0,
             vertexColors: false,
             flatShading: true,
             side: THREE.DoubleSide,
+            clipShadows: true,
           });
         });
 
         scene.add(gltf.scene);
         runtime.gltfScene = gltf.scene;
         runtime.box = new THREE.Box3().setFromObject(gltf.scene);
+        const { studio } = createStudioLighting(runtime.box);
+        scene.add(studio);
         applyPresentation(
           runtime,
           node,
@@ -415,7 +440,20 @@ export function Model3DViewer({
         );
 
         const startReveal = () => {
-          if (runtime.reveal) return;
+          if (runtime.reveal) {
+            if (reducedMotion.matches) { runtime.reveal.finish(); return; }
+            runtime.reveal.seek(0);
+            playback.current.paused = false;
+            setPaused(false);
+            runtime.cameraTour = runtime.camera instanceof THREE.PerspectiveCamera
+              ? createAssemblyCameraTour(runtime.camera.position, runtime.controls.target, runtime.box)
+              : null;
+            node.dataset.cameraMotion = runtime.cameraTour ? "guided" : "manual";
+            return;
+          }
+          setPaused(false);
+          playback.current.paused = false;
+          setAssemblyStatus({ progress: 0, elapsed: 0 });
           const targets = buildAssemblyTargets(
             gltf.scene,
             profile.fragmentCount,
@@ -428,19 +466,26 @@ export function Model3DViewer({
           node.dataset.frameQualityLocked = "false";
           if (!targets.count || reducedMotion.matches) {
             gltf.scene.visible = true;
-            runtime.indicators.visible = false;
             runtime.indicators.visible = true;
             gltf.scene.traverse((object) => {
               if (!(object instanceof THREE.Mesh)) return;
+              object.visible = true;
               for (const material of [object.material].flat()) {
+                material.clippingPlanes = [];
+                material.depthWrite = true;
                 material.transparent = false;
                 material.opacity = 1;
               }
             });
             setRevealPlaying(false);
+            setAssemblyStatus({ progress: 1, elapsed: targets.duration });
             return;
           }
 
+          runtime.cameraTour = runtime.camera instanceof THREE.PerspectiveCamera
+            ? createAssemblyCameraTour(runtime.camera.position, runtime.controls.target, runtime.box)
+            : null;
+          node.dataset.cameraMotion = runtime.cameraTour ? "guided" : "manual";
           gltf.scene.visible = true;
           gltf.scene.traverse((object) => {
             if (!(object instanceof THREE.Mesh)) return;
@@ -480,34 +525,48 @@ export function Model3DViewer({
           const poseScratch = createAssemblyPoseScratch();
           const solidMeshes = targets.sourceMeshes;
           const surfaceProgressByMesh = new Float32Array(solidMeshes.length);
+          const firstArrival = new Float32Array(solidMeshes.length).fill(Infinity);
+          for (let i = 0; i < targets.count; i++) {
+            const meshIndex = targets.meshIndices[i];
+            firstArrival[meshIndex] = Math.min(firstArrival[meshIndex], targets.delays[i] + targets.durations[i]);
+          }
+          const formation = solidMeshes.map((mesh) => {
+            const bounds = new THREE.Box3().setFromObject(mesh);
+            const floor = mesh.name.toLowerCase().includes("floor");
+            const plane = new THREE.Plane(new THREE.Vector3(floor ? -1 : 0, floor ? 0 : -1, 0), 0);
+            for (const material of [mesh.material].flat()) material.clippingPlanes = [plane];
+            return { plane, min: floor ? bounds.min.x : bounds.min.y, max: floor ? bounds.max.x : bounds.max.y };
+          });
           const particleIndices = new Uint32Array(targets.count);
           for (let i = 0; i < targets.count; i++) particleIndices[i] = i;
           const frameIntervals = new Float32Array(60);
           const duration = targets.duration;
           let finished = false;
-          let hiddenAt = 0;
+          let elapsed = 0;
+          let lastStatusUpdate = 0;
           let visibleMeshCount = 0;
 
           const finish = () => {
             if (finished) return;
             finished = true;
+            elapsed = duration;
+            reveal.completed = true;
+            takeCameraControl();
             gltf.scene.visible = true;
             gltf.scene.traverse((object) => {
               if (!(object instanceof THREE.Mesh)) return;
               object.visible = true;
               for (const material of [object.material].flat()) {
+                material.clippingPlanes = [];
                 material.transparent = false;
                 material.opacity = 1;
                 material.depthWrite = true;
               }
             });
             runtime.indicators.visible = true;
-            scene.remove(particles);
-            particles.geometry.dispose();
-            particles.material.dispose();
-            runtime.reveal = null;
-            runtime.skipReveal = null;
-            document.removeEventListener("visibilitychange", visibilityChange);
+            // Keep the sampled assembly available for instant backwards scrubbing.
+            particles.visible = false;
+
             node.dataset.gltfVisible = String(gltf.scene.visible);
             node.dataset.visibleMeshCount = String(
               solidMeshes.filter((mesh) => mesh.visible).length,
@@ -515,6 +574,8 @@ export function Model3DViewer({
             node.dataset.modelBounds =
               `${runtime.box.min.x},${runtime.box.min.y},${runtime.box.min.z};${runtime.box.max.x},${runtime.box.max.y},${runtime.box.max.z}`;
             setRevealPlaying(false);
+            setPaused(false);
+            setAssemblyStatus({ progress: 1, elapsed: duration });
           };
 
           const reveal: AssemblyReveal = {
@@ -532,19 +593,56 @@ export function Model3DViewer({
             qualityChanges: 0,
             qualityLocked: false,
             previousFrame: performance.now(),
-            update(now) {
+            completed: false,
+            seek(progress) {
+              if (!Number.isFinite(progress)) return;
+              elapsed = THREE.MathUtils.clamp(progress, 0, 1) * duration;
+              finished = false;
+              reveal.completed = false;
+              particles.visible = true;
+              takeCameraControl();
+              playback.current.paused = true;
+              setPaused(true);
+              setRevealPlaying(true);
+              runtime.indicators.visible = false;
+              visibleMeshCount = 0;
+              for (let j = 0; j < solidMeshes.length; j++) {
+                solidMeshes[j].visible = false;
+                for (const material of [solidMeshes[j].material].flat()) {
+                  material.clippingPlanes = [formation[j].plane];
+                }
+              }
+              node.dataset.visibleMeshCount = "0";
+              reveal.previousFrame = performance.now();
+              reveal.frameIndex = 0;
+              reveal.update(reveal.previousFrame, true);
+            },
+            update(now, seekFrame = false) {
               if (finished) return;
-              const elapsed = (now - reveal.started) / 1000;
               const frameDelta =
                 reveal.previousFrame > 0
                   ? (now - reveal.previousFrame) / 1000
                   : 1 / 60;
               reveal.previousFrame = now;
-              if (reveal.frameIndex < reveal.frameIntervals.length) {
+              if (!seekFrame) elapsed = advanceAssemblyTime(elapsed, frameDelta, playback.current.speed,
+                playback.current.paused || document.hidden);
+              if (seekFrame || now - lastStatusUpdate > 100) {
+                setAssemblyStatus({ progress: Math.min(elapsed / duration, 1), elapsed });
+                lastStatusUpdate = now;
+              }
+              if (!seekFrame && (playback.current.paused || document.hidden)) return;
+              if (runtime.cameraTour) {
+                const tour = sampleAssemblyCameraTour(runtime.cameraTour, elapsed / duration);
+                runtime.camera.position.copy(tour.position);
+                runtime.controls.target.copy(tour.target);
+                runtime.camera.lookAt(tour.target);
+                runtime.controls.update();
+              }
+              if (!seekFrame && frameDelta <= 0.1 && reveal.frameIndex < reveal.frameIntervals.length) {
                 reveal.frameIntervals[reveal.frameIndex++] = frameDelta;
               }
               if (
-                reveal.frameIndex >= 60 &&
+                !seekFrame && reveal.frameIndex >= 60 &&
                 elapsed >= 0.75 &&
                 !reveal.qualityLocked
               ) {
@@ -621,23 +719,12 @@ export function Model3DViewer({
               }
               for (let j = 0; j < solidMeshes.length; j++) {
                 const mesh = solidMeshes[j];
-                const surfaceProgress = assemblySurfaceProgress(
-                  elapsed,
-                  targets.meshSettleTimes[j],
-                );
-                surfaceProgressByMesh[j] = surfaceProgress;
-                const shouldBeVisible = surfaceProgress > 0;
-                if (mesh.visible !== shouldBeVisible) {
-                  mesh.visible = shouldBeVisible;
-                  visibleMeshCount += shouldBeVisible ? 1 : -1;
+                const wasVisible = mesh.visible;
+                surfaceProgressByMesh[j] = updateAssemblySurface(mesh, formation[j], elapsed,
+                  firstArrival[j], targets.meshSettleTimes[j], targets.cubeSize);
+                if (mesh.visible !== wasVisible) {
+                  visibleMeshCount += mesh.visible ? 1 : -1;
                   node.dataset.visibleMeshCount = String(visibleMeshCount);
-                }
-                if (shouldBeVisible) {
-                  for (const meshMaterial of [mesh.material].flat()) {
-                    meshMaterial.transparent = true;
-                    meshMaterial.depthWrite = false;
-                    meshMaterial.opacity = surfaceProgress;
-                  }
                 }
               }
 
@@ -647,7 +734,8 @@ export function Model3DViewer({
                 const visibilityProgress = assemblyParticleVisibility(
                   elapsed,
                   targets.delays[i],
-                  surfaceProgressByMesh[sourceIndex],
+                  Math.max(surfaceProgressByMesh[sourceIndex], assemblySurfaceProgress(
+                    elapsed, targets.delays[i] + targets.durations[i] + 0.25)),
                 );
                 updateAssemblyParticlePose(
                   targets,
@@ -673,19 +761,18 @@ export function Model3DViewer({
               if (elapsed >= duration) finish();
             },
             finish,
-            dispose: finish,
+            dispose() {
+              finish();
+              scene.remove(particles);
+              particles.geometry.dispose();
+              particles.material.dispose();
+              runtime.reveal = null;
+              runtime.skipReveal = null;
+            },
           };
           runtime.reveal = reveal;
           runtime.skipReveal = finish;
-          const visibilityChange = () => {
-            if (document.hidden) {
-              hiddenAt = performance.now();
-            } else if (hiddenAt > 0) {
-              reveal.started += performance.now() - hiddenAt;
-              hiddenAt = 0;
-            }
-          };
-          document.addEventListener("visibilitychange", visibilityChange);
+          setTimelineReady(true);
           setRevealPlaying(true);
         };
 
@@ -694,12 +781,18 @@ export function Model3DViewer({
         };
         reducedMotion.addEventListener("change", onMotionChange);
         runtimeRef.current = runtime;
+        runtime.replayReveal = startReveal;
         startReveal();
         setLoading(false);
 
+        let previousRender = performance.now();
         renderer.setAnimationLoop(() => {
+          const now = performance.now();
+          const delta = Math.min(Math.max((now - previousRender) / 1000, 0), 0.1);
+          previousRender = now;
+          runtime.controls.dampingFactor = 1 - Math.exp(-8 * delta);
           runtime.controls.update();
-          runtime.reveal?.update(performance.now());
+          runtime.reveal?.update(now);
           renderer.render(scene, runtime.camera);
         });
         node.setAttribute("aria-busy", "false");
@@ -810,6 +903,9 @@ export function Model3DViewer({
       resize.disconnect();
       renderer.setAnimationLoop(null);
       runtime.controls.dispose();
+      renderer.domElement.removeEventListener("pointerdown", takeCameraControl, true);
+      renderer.domElement.removeEventListener("wheel", takeCameraControl, true);
+      renderer.domElement.removeEventListener("keydown", takeCameraControl, true);
       disposeObject(scene);
       renderer.dispose();
       renderer.domElement.removeEventListener("keydown", keydown);
@@ -878,6 +974,33 @@ export function Model3DViewer({
         <p className="viewer-error" role="alert">
           {error}
         </p>
+      )}
+      {!loading && !error && (
+        <div className="assembly-playback">
+          <div className="assembly-caption">
+            <span className="assembly-label">ASSEMBLY STUDY</span>
+            <strong>{!revealPlaying ? "Ready to explore" : assemblyStatus.elapsed < ASSEMBLY_CHAPTERS.walls ? "01 / Laying the floor" : assemblyStatus.elapsed < ASSEMBLY_CHAPTERS.doors ? "02 / Raising the walls" : "03 / Fitting doors & windows"}</strong>
+            <span>{paused && revealPlaying ? "Paused · " : ""}{Math.round(assemblyStatus.progress * 100)}%</span>
+          </div>
+          <label className="assembly-timeline">
+            <span className="assembly-timeline-heading"><span>Assembly timeline</span><span>Drag to inspect any stage</span></span>
+            <input type="range" min={0} max={1000} step={1}
+              value={Math.round(assemblyStatus.progress * 1000)}
+              disabled={!timelineReady}
+              aria-label="Assembly timeline"
+              aria-valuetext={`${Math.round(assemblyStatus.progress * 100)} percent assembled`}
+              onChange={(event) => runtimeRef.current?.reveal?.seek(Number(event.target.value) / 1000)} />
+            <span className="assembly-timeline-labels" aria-hidden="true"><span>Start</span><span>Formation</span><span>Complete</span></span>
+          </label>
+          <div className="assembly-buttons">
+            {revealPlaying ? <button type="button" className="secondary" onClick={() => { playback.current.paused = !paused; setPaused(!paused); }}>{paused ? "Resume assembly" : "Pause assembly"}</button>
+              : <button type="button" className="secondary" onClick={() => runtimeRef.current?.replayReveal?.()}>Replay assembly</button>}
+            <label>Playback speed <select value={speed} onChange={(event) => setSpeed(Number(event.target.value))} aria-label="Assembly playback speed">
+              <option value={0.5}>0.5× · Slow</option><option value={1}>1× · Normal</option><option value={1.25}>1.25× · Brisk</option><option value={1.5}>1.5× · Fast</option>
+            </select></label>
+            <span className="assembly-hint">{revealPlaying ? "Drag to take camera control" : "Drag to orbit"} · Scroll to get closer</span>
+          </div>
+        </div>
       )}
       <div className="viewer-actions">
         {revealPlaying && (
