@@ -8,17 +8,17 @@
 
 ## Test layout
 
-| Path | Scope | Runner / entry point |
-| --- | --- | --- |
-| `tests/test_pipeline.py` | API/job pipeline, job ownership, revision handling, geometry, exports and related integration checks | `unittest` discovery |
-| `tests/test_boundaries.py` | Upload and mask boundaries, storage/admission behavior and failure cases | `unittest` discovery |
-| `tests/test_data.py` | Dataset manifest and audit behavior | `unittest` discovery |
-| `tests/test_maintenance.py` | Snapshot, restore, verification and cleanup behavior | `unittest` discovery |
-| `tests/test_watchdog.py` | Worker supervisor recovery and stale-attempt behavior | `unittest` discovery |
-| `tests/test_regularize.py` | Rectilinear regularization, openings, fallback behavior and export checks | `pytest`-style tests |
-| `tests/model_smoke.py` | Offline model construction, strict hash check and repeated inference with a temporary untrained checkpoint | `python -m tests.model_smoke` |
-| `tests/browser_smoke.py` | Browser workflow with a synthetic segmentation worker and temporary local services | `python -m tests.browser_smoke` |
-| `frontend/lib/assembly-reveal.test.ts` | Particle assembly target generation | `npm run test:assembly` |
+| Path                                   | Scope                                                                                                      | Runner / entry point            |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `tests/test_pipeline.py`               | API/job pipeline, job ownership, revision handling, geometry, exports and related integration checks       | `unittest` discovery            |
+| `tests/test_boundaries.py`             | Upload and mask boundaries, storage/admission behavior and failure cases                                   | `unittest` discovery            |
+| `tests/test_data.py`                   | Dataset manifest and audit behavior                                                                        | `unittest` discovery            |
+| `tests/test_maintenance.py`            | Snapshot, restore, verification and cleanup behavior                                                       | `unittest` discovery            |
+| `tests/test_watchdog.py`               | Worker supervisor recovery and stale-attempt behavior                                                      | `unittest` discovery            |
+| `tests/test_regularize.py`             | Rectilinear regularization, openings, fallback behavior and export checks                                  | `pytest`-style tests            |
+| `tests/model_smoke.py`                 | Offline model construction, strict hash check and repeated inference with a temporary untrained checkpoint | `python -m tests.model_smoke`   |
+| `tests/browser_smoke.py`               | Browser workflow with a synthetic segmentation worker and temporary local services                         | `python -m tests.browser_smoke` |
+| `frontend/lib/assembly-reveal.test.ts` | Particle assembly target generation                                                                        | `npm run test:assembly`         |
 
 `tests/test_regularize.py` imports `pytest` and uses fixtures and pytest decorators. `pytest` is not listed in `backend/requirements.txt`, `backend/requirements-model.txt` or `training/requirements.txt`; install it separately to run that file. The other listed Python test modules use `unittest` test cases.
 
@@ -75,13 +75,13 @@ The repository does not include a single script that combines all these commands
 
 The staged API path completed one real sample through upload, segmentation, review-state retrieval, geometry generation and protected GLB/OBJ downloads. The downloaded artifact sizes and SHA-256 values matched their database records. Both exports re-imported with non-empty geometry and finite bounds.
 
-| Observation | Recorded value | Qualification |
-| --- | ---: | --- |
-| Upload | 2.219 s | One sample |
-| Enqueue to review | 7.010 s | One sample; worker stage 6.427 s, polling-observed queue estimate 0.56 s |
-| Geometry enqueue to completion | 2.161 s | One sample; worker stage 1.546 s, polling-observed queue estimate 0.553 s |
-| Worker readiness after recreation | 33.65 s | Staging observation |
-| Sampled idle worker memory | About 810 MiB | Peak memory was not measured |
+| Observation                       | Recorded value | Qualification                                                             |
+| --------------------------------- | -------------: | ------------------------------------------------------------------------- |
+| Upload                            |        2.219 s | One sample                                                                |
+| Enqueue to review                 |        7.010 s | One sample; worker stage 6.427 s, polling-observed queue estimate 0.56 s  |
+| Geometry enqueue to completion    |        2.161 s | One sample; worker stage 1.546 s, polling-observed queue estimate 0.553 s |
+| Worker readiness after recreation |        33.65 s | Staging observation                                                       |
+| Sampled idle worker memory        |  About 810 MiB | Peak memory was not measured                                              |
 
 These values are individual observations, not p50/p95 latency, throughput or capacity measurements. The staging run also checked that readiness returned 503 for a mismatched model identity and 200 for the configured identity.
 
@@ -91,9 +91,9 @@ Earlier Phase 4 model qualification notes in `ops/STATUS.md` report a checkpoint
 
 ## Known blockers
 
-### HTTPS staging frontend does not hydrate
+### HTTPS staging hydration was corrected
 
-The Phase 5 handoff reports that the current Caddy Content Security Policy contains `script-src 'self'`, which blocks inline Next.js scripts. The browser showed React error `#412`, and the upload UI remained disabled. The API workflow was exercised separately, but that does not establish that the current HTTPS browser UI works.
+The original Phase 5 staging run found that Caddy's `script-src 'self'` blocked Next.js inline scripts and prevented hydration. `frontend/proxy.ts` now supplies a per-request nonce policy and Caddy no longer sets CSP. The later header and browser hydration checks recorded in `ops/STATUS.md` passed. A full trained-model browser qualification remains outstanding.
 
 ### Trained-model quality remains unqualified
 
@@ -122,13 +122,13 @@ The API's built-in admission limit is not a substitute for a trusted per-client 
 
 **HOLD — not approved for public production release by the recorded handoff.**
 
-`ops/STATUS.md` states that no production deployment, release, cutover, public exposure or PR creation was performed during the recorded work. The outstanding CSP issue, missing trusted holdout qualification, incomplete external backup configuration and unverified public operations remain release gates. This document does not authorize deployment or deletion scheduling.
+`ops/STATUS.md` states that no production deployment, release, cutover, public exposure or PR creation was performed during the recorded work. Missing trusted holdout qualification, incomplete external backup configuration and unverified public operations remain release gates. This document does not authorize deployment or deletion scheduling.
 
 The handoff references `docs/release.md` for more detailed release identities and evidence, but that file is not present in the supplied source export. It is not reconstructed here.
 
 ## Related documentation
 
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](architecture.md)
 - [Model and inference](MODEL_AND_INFERENCE.md)
 - [Dataset, training and qualification](DATASET_TRAINING_AND_QUALIFICATION.md)
 - [Operations](OPERATIONS.md)

@@ -15,13 +15,13 @@ The model is constructed with `num_classes=5`. The code uses the same architectu
 
 The class IDs are a shared contract between the model, mask files, browser editor, dataset converter and geometry builder.
 
-| ID | Class | Meaning in the application |
-| ---: | --- | --- |
-| 0 | Background | Pixels not assigned to a modeled plan element |
-| 1 | Wall | Wall regions |
-| 2 | Door | Door/opening regions |
-| 3 | Window | Window/opening regions |
-| 4 | Floor | Floor regions |
+|  ID | Class      | Meaning in the application                    |
+| --: | ---------- | --------------------------------------------- |
+|   0 | Background | Pixels not assigned to a modeled plan element |
+|   1 | Wall       | Wall regions                                  |
+|   2 | Door       | Door/opening regions                          |
+|   3 | Window     | Window/opening regions                        |
+|   4 | Floor      | Floor regions                                 |
 
 Masks are one-channel 8-bit PNG images whose pixel values are these numeric IDs. The colorized preview is a separate artifact; it must not be submitted as the editable label mask.
 
@@ -29,10 +29,10 @@ Masks are one-channel 8-bit PNG images whose pixel values are these numeric IDs.
 
 `backend/preprocessing.py` converts an image to RGB and prepares a 512 x 512 white canvas. The predictor accepts two policies:
 
-| Policy | Behavior | Trade-off |
-| --- | --- | --- |
-| `stretch` | Resize the entire source to 512 x 512 | Fills the input square but changes the source aspect ratio |
-| `fit` | Resize while preserving aspect ratio so the longest side is 512 px, then center on a white 512 x 512 canvas | Preserves source proportions but introduces white padding |
+| Policy    | Behavior                                                                                                    | Trade-off                                                  |
+| --------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `stretch` | Resize the entire source to 512 x 512                                                                       | Fills the input square but changes the source aspect ratio |
+| `fit`     | Resize while preserving aspect ratio so the longest side is 512 px, then center on a white 512 x 512 canvas | Preserves source proportions but introduces white padding  |
 
 The transform records the original source dimensions and the occupied region in the 512 x 512 canvas. The predicted mask is cropped to that region and resized back to the original source dimensions using nearest-neighbor resampling. The output therefore returns to the source image orientation and resolution.
 
@@ -48,7 +48,6 @@ The upload decoder separately applies EXIF orientation correction and composites
 The predictor supports one or four exact quarter-turn passes (`FP_TTA=1` or `FP_TTA=4`). For each pass, it rotates the normalized input by 0, 90, 180 or 270 degrees as configured, runs inference, resizes logits to 512 x 512, applies softmax, inverse-rotates the probabilities and accumulates them. The final class map is the `argmax` across the averaged probability scores.
 
 Inference runs under `torch.inference_mode()`. The predictor validates that model output has shape `(1, 5, H, W)` and contains only finite values. The restored mask is validated as a 2D uint8 array with class IDs 0 through 4.
-
 
 ```mermaid
 flowchart TD
@@ -73,11 +72,11 @@ For `FP_TTA=1`, the single pass proceeds directly to probability accumulation; t
 
 The standard Compose worker uses CPU Torch and defaults to:
 
-| Setting | Default |
-| --- | --- |
-| `FP_PREPROCESS` | `stretch` |
-| `FP_TTA` | `4` |
-| Device | `cpu` |
+| Setting          | Default                                 |
+| ---------------- | --------------------------------------- |
+| `FP_PREPROCESS`  | `stretch`                               |
+| `FP_TTA`         | `4`                                     |
+| Device           | `cpu`                                   |
 | `FP_CPU_THREADS` | `2` threads passed as `OMP_NUM_THREADS` |
 
 `FP_TTA` and preprocessing are constrained by `Predictor.load` to the supported values. The worker loads the predictor once at process startup and reuses it for subsequent jobs.
@@ -127,7 +126,7 @@ The model smoke test uses an untrained synthetic checkpoint to exercise architec
 
 ## Related documentation
 
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](architecture.md)
 - [Geometry and measurements](GEOMETRY_AND_MEASUREMENTS.md)
 - [Dataset, training and qualification](DATASET_TRAINING_AND_QUALIFICATION.md)
 - [Operations](OPERATIONS.md)

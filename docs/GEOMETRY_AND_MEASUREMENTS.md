@@ -14,14 +14,16 @@ Geometry generation starts from the saved one-channel label mask, not the color 
 
 The geometry path uses the same `plan_shapes()` function for opening discovery, review outlines and mesh extrusion. This is important because opening identifiers and fitted opening faces must be based on the same geometry in both review and generation.
 
-
 ```mermaid
 flowchart TD
     A["Reviewed grayscale label mask"] --> B["Build per-class pixel-cell footprints"]
     B --> C["Try rectilinear regularization"]
     C --> D{"Accepted as safe?"}
     D -->|"Yes"| E["Use regularized plan shapes"]
-    D -->|"No / exception"| F["Use footprint and bounded boundary-fitting path"]
+    D -->|"No / exception"| M["Try shared-boundary smoothing and axis fitting"]
+    M --> N{"Accepted as safe?"}
+    N -->|"Yes"| E
+    N -->|"No / exception"| F["Use footprint and bounded boundary-fitting path"]
     E --> G["Derive hosted and detached openings"]
     F --> G
     G --> H["Build fitted outline and revision-scoped opening IDs"]
@@ -40,7 +42,7 @@ If regularization declines the plan, the existing footprint-and-boundary-fitting
 
 The current implementation tries a rectilinear CAD-style regularization pass first. `backend/regularize.py` estimates wall thickness from mask runs, smooths labels, detects horizontal and vertical wall bands, snaps band centerlines/thicknesses, closes eligible corners and T-junctions, places door/window regions across host-wall depth and derives candidate floor regions from enclosed rooms. It checks the result against the segmentation mask; it declines unsupported or unsafe plans.
 
-If regularization declines or raises an exception, `plan_shapes()` falls back to the existing footprint-and-boundary-fitting path. That fitter partitions the source into 64 px tiles and accepts only local candidates that preserve geometry validity, component/hole counts, adjacency and bounded displacement. It also contains guarded fitting paths for supported diagonal wall runs. The fitter keeps original edges when checks fail.
+If CAD reconstruction declines or raises an exception, `plan_shapes()` tries shared-boundary smoothing. It simplifies shared edges, aligns long nearly horizontal or vertical runs, and protects original door/window shapes and nearby junctions. It accepts a result only when coverage, component and hole counts, adjacency, displacement, and overlap checks pass. If that also declines, the existing footprint-and-boundary fitter partitions the source into 64 px tiles and uses guarded local and diagonal fitting. It keeps original edges when checks fail.
 
 Regularization is an optional improvement, not a requirement for geometry generation. If a regularized shape reaches scene construction but fails with a handled geometry `Problem`, the code retries using the non-regularized path.
 
@@ -86,21 +88,21 @@ Vertical values are expressed in metres in saved job parameters. The review UI a
 
 For newly created jobs, `backend/measurements.py` defines:
 
-| Dimension | Current code default |
-| --- | ---: |
-| Wall height | 1.20 m |
-| Door head height | 1.20 m |
-| Window sill height | 0.60 m |
-| Window head height | 1.05 m |
+| Dimension          | Current code default |
+| ------------------ | -------------------: |
+| Wall height        |               1.20 m |
+| Door head height   |               1.20 m |
+| Window sill height |               0.60 m |
+| Window head height |               1.05 m |
 
 The code also defines `LEGACY_VERTICAL_DIMENSIONS`:
 
-| Dimension | Legacy value |
-| --- | ---: |
-| Wall height | 2.50 m |
-| Door head height | 2.05 m |
-| Window sill height | 0.85 m |
-| Window head height | 2.05 m |
+| Dimension          | Legacy value |
+| ------------------ | -----------: |
+| Wall height        |       2.50 m |
+| Door head height   |       2.05 m |
+| Window sill height |       0.85 m |
+| Window head height |       2.05 m |
 
 When `Store` migrates a version-1 database to version 2, it fills missing saved dimensions using the legacy values. This is different from the defaults used when creating a new job under the current code.
 
@@ -122,11 +124,11 @@ The backend uses Trimesh polygon extrusion with the `earcut` engine. Plan x/y fo
 
 The generated scene uses semantic vertex colors:
 
-| Mesh role | Color source |
-| --- | --- |
-| Wall | `COLORS["wall"]` in `backend/obj_generator.py` |
-| Window frame | `COLORS["window"]` |
-| Floor | `COLORS["floor"]` |
+| Mesh role    | Color source                                   |
+| ------------ | ---------------------------------------------- |
+| Wall         | `COLORS["wall"]` in `backend/obj_generator.py` |
+| Window frame | `COLORS["window"]`                             |
+| Floor        | `COLORS["floor"]`                              |
 
 The backend exports two formats:
 
@@ -139,12 +141,12 @@ Exports are re-imported before storage. Both formats must contain geometry, fini
 
 Non-fatal warnings surfaced by the backend include:
 
-| Warning | Meaning in the implementation |
-| --- | --- |
+| Warning               | Meaning in the implementation                               |
+| --------------------- | ----------------------------------------------------------- |
 | `review_segmentation` | A segmentation result is available and requires user review |
-| `unattached_opening` | Some door/window regions are not hosted at both ends |
-| `openings_not_placed` | Regularization skipped one or more opening candidates |
-| `floor_missing` | No floor shape was available for the scene |
+| `unattached_opening`  | Some door/window regions are not hosted at both ends        |
+| `openings_not_placed` | Regularization skipped one or more opening candidates       |
+| `floor_missing`       | No floor shape was available for the scene                  |
 
 The geometry implementation has limits on mask size, run count, polygon parts, face count and exported file size. These are guardrails against pathological input, not a promise that arbitrary plans can be converted. Irregular plans, diagonal plans, noisy labels or poorly connected openings can fall back to the baseline path or require manual correction.
 

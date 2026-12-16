@@ -4,7 +4,7 @@ FloorPlan3D is a single-host application that converts a 2D floor-plan image int
 
 The workflow is intentionally review-based: model predictions are not accepted automatically. Users can correct the labels, calibrate a plan distance, set vertical dimensions, inspect the generated model, and download the resulting files.
 
-> **Current release status: HOLD.** The operational handoff dated December 15, 2026 records a successful API-path staging test for one real sample, but the HTTPS browser interface is currently blocked by the configured Content Security Policy. Trained-model holdout quality and public production readiness are also not qualified. Do not expose this configuration to the public internet. See [Testing and current status](docs/TESTING_AND_STATUS.md).
+> **Current release status: HOLD.** The operational handoff dated December 15, 2026 records a successful API-path staging test for one real sample. A later nonce-based Content Security Policy correction passed header and browser hydration checks. Trained-model holdout quality and public production readiness remain unqualified. Do not expose this configuration to the public internet. See [Testing and current status](docs/TESTING_AND_STATUS.md).
 
 ## What the application does
 
@@ -183,7 +183,7 @@ The [`docs/`](docs/INDEX.md) folder contains the detailed technical and operatio
 | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | [Documentation index](docs/INDEX.md)                                               | Documentation map, scope, and evidence conventions                                  |
 | [Features](docs/FEATURES.md)                                                       | User workflow, review tools, measurements, model inspection, and boundaries         |
-| [Architecture](docs/ARCHITECTURE.md)                                               | Runtime components, request flow, job states, and deployment boundaries             |
+| [Architecture](docs/architecture.md)                                               | Runtime components, request flow, job states, and deployment boundaries             |
 | [API reference](docs/API_REFERENCE.md)                                             | Implemented routes, authorization, request and response contracts                   |
 | [Technology stack](docs/TECHNOLOGY_STACK.md)                                       | Declared libraries, runtimes, and their roles                                       |
 | [Model and inference](docs/MODEL_AND_INFERENCE.md)                                 | Model structure, preprocessing, inference, and checkpoint validation                |

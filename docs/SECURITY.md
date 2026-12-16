@@ -80,19 +80,19 @@ This is a local staging configuration, not a public-domain ingress design. The c
 
 The code defaults include:
 
-| Control | Default | Scope |
-| --- | ---: | --- |
-| Source file size | 16 MiB | Upload body file |
-| Decoded image side | 8,192 px | Either image dimension |
-| Decoded pixel count | 4,000,000 | Total image pixels |
-| Stored jobs | 128 | Job records |
-| Admissions | 12 per hour | Client identity visible to API |
-| Simultaneous upload handlers | 2 | API process |
-| Stage deadline | 300 seconds | Worker attempt |
-| Job expiry | 24 hours | Job access lifetime |
-| Minimum free disk reserve | 256 MiB | Data filesystem |
-| Geometry command body | 8 KiB | Stage request JSON |
-| Mask revisions | 32 | Edit revision ceiling; further edits are rejected once current revision is at the limit |
+| Control                      |     Default | Scope                                                                                   |
+| ---------------------------- | ----------: | --------------------------------------------------------------------------------------- |
+| Source file size             |      16 MiB | Upload body file                                                                        |
+| Decoded image side           |    8,192 px | Either image dimension                                                                  |
+| Decoded pixel count          |   4,000,000 | Total image pixels                                                                      |
+| Stored jobs                  |         128 | Job records                                                                             |
+| Admissions                   | 12 per hour | Client identity visible to API                                                          |
+| Simultaneous upload handlers |           2 | API process                                                                             |
+| Stage deadline               | 300 seconds | Worker attempt                                                                          |
+| Job expiry                   |    24 hours | Job access lifetime                                                                     |
+| Minimum free disk reserve    |     256 MiB | Data filesystem                                                                         |
+| Geometry command body        |       8 KiB | Stage request JSON                                                                      |
+| Mask revisions               |          32 | Edit revision ceiling; further edits are rejected once current revision is at the limit |
 
 These are configurable application defaults, not measured production capacity. The API's per-hour admission counter is based on the client identity visible to the API. When a shared proxy is used, it may see the proxy as the direct peer. `ops/STATUS.md` calls for a trusted upstream per-client limiter and a suitable aggregate API budget before shared/public deployment. No general-purpose public per-client rate-limiting service is included in this snapshot.
 
@@ -118,7 +118,7 @@ Until the public ingress and rate-limit gaps are resolved, do not expose the cur
 
 ## Related documentation
 
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](architecture.md)
 - [API reference](API_REFERENCE.md)
 - [Jobs and storage](JOBS_AND_STORAGE.md)
 - [Model and inference](MODEL_AND_INFERENCE.md)

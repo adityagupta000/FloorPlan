@@ -41,7 +41,6 @@ Caddy is an optional ingress layer in the local Compose setup. The Flask API and
 
 The browser polls the job endpoint while a job is queued or running. Polling begins at 650 ms and backs off up to 8 seconds after request failures. The capability is held in browser application state; it is not stored as a recoverable login or account session.
 
-
 ### Request sequence
 
 ```mermaid
@@ -85,17 +84,17 @@ sequenceDiagram
 
 ## Runtime components
 
-| Component | Implementation | Responsibility |
-| --- | --- | --- |
-| Web interface | Next.js App Router, React and TypeScript | Upload, progress polling, mask review, calibration, dimensions, 3D preview and downloads |
-| API | Flask 3.1.2 served by Waitress | Upload validation, capability authorization, job state changes, mask revisions, openings and artifact delivery |
-| Persistent state | SQLite in `FP_ROOT/jobs.sqlite` | Jobs, artifact metadata, admission counters and worker heartbeat/model identity |
-| Artifact storage | Private filesystem directories under `FP_ROOT` | Source PNG, label mask, preview, GLB and OBJ files |
-| Worker | `python -m backend.worker` | Model loading, segmentation, geometry generation and artifact publication |
-| Worker supervisor | Same `backend.worker` module, parent process | Restarts child worker after detected timeout/stall and marks interrupted attempts failed |
-| Model | PyTorch ResNet50 U-Net with attention gates | Predicts five semantic classes from a floor-plan image |
-| Geometry | Shapely and Trimesh, with `mapbox-earcut` | Vectorizes labels, builds extruded meshes and exports GLB/OBJ |
-| Local ingress | Caddy 2.10.2 | Loopback HTTP-to-HTTPS redirect, internal localhost certificate and response security headers |
+| Component         | Implementation                                 | Responsibility                                                                                                 |
+| ----------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Web interface     | Next.js App Router, React and TypeScript       | Upload, progress polling, mask review, calibration, dimensions, 3D preview and downloads                       |
+| API               | Flask 3.1.2 served by Waitress                 | Upload validation, capability authorization, job state changes, mask revisions, openings and artifact delivery |
+| Persistent state  | SQLite in `FP_ROOT/jobs.sqlite`                | Jobs, artifact metadata, admission counters and worker heartbeat/model identity                                |
+| Artifact storage  | Private filesystem directories under `FP_ROOT` | Source PNG, label mask, preview, GLB and OBJ files                                                             |
+| Worker            | `python -m backend.worker`                     | Model loading, segmentation, geometry generation and artifact publication                                      |
+| Worker supervisor | Same `backend.worker` module, parent process   | Restarts child worker after detected timeout/stall and marks interrupted attempts failed                       |
+| Model             | PyTorch ResNet50 U-Net with attention gates    | Predicts five semantic classes from a floor-plan image                                                         |
+| Geometry          | Shapely and Trimesh, with `mapbox-earcut`      | Vectorizes labels, builds extruded meshes and exports GLB/OBJ                                                  |
+| Local ingress     | Caddy 2.10.2                                   | Loopback HTTP-to-HTTPS redirect, internal localhost certificate and response security headers                  |
 
 There is no Redis queue, PostgreSQL database, cloud object-storage service, hosted inference endpoint or separate scheduler in this source snapshot. Queued work is represented in SQLite and consumed by the worker.
 
@@ -125,17 +124,17 @@ A worker attempt has a unique attempt ID and deadline. Publication updates are c
 
 ## Repository structure
 
-| Path | Contents |
-| --- | --- |
-| `backend/` | Flask application, settings, image validation, model, inference, jobs, worker, geometry and maintenance |
-| `backend/migrations/` | Initial SQLite schema migration |
-| `frontend/app/` | Next.js root layout and home page |
-| `frontend/components/` | Landing page, workflow/review UI, Three.js model viewer and controls |
-| `frontend/lib/` | API client/types, grayscale PNG encoding and assembly-reveal implementation/tests |
-| `ops/` | Caddy configuration, backup and cleanup scripts, model qualification command and status handoff |
-| `tests/` | Python API/pipeline, boundary, dataset, maintenance, watchdog, model and browser smoke tests |
-| `training/` | Dataset conversion, metrics, validation comparison, confusion/evaluation and training script |
-| `compose.yaml` | API, worker, web and Caddy services plus named volumes |
+| Path                   | Contents                                                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `backend/`             | Flask application, settings, image validation, model, inference, jobs, worker, geometry and maintenance |
+| `backend/migrations/`  | Initial SQLite schema migration                                                                         |
+| `frontend/app/`        | Next.js root layout and home page                                                                       |
+| `frontend/components/` | Landing page, workflow/review UI, Three.js model viewer and controls                                    |
+| `frontend/lib/`        | API client/types, grayscale PNG encoding and assembly-reveal implementation/tests                       |
+| `ops/`                 | Caddy configuration, backup and cleanup scripts, model qualification command and status handoff         |
+| `tests/`               | Python API/pipeline, boundary, dataset, maintenance, watchdog, model and browser smoke tests            |
+| `training/`            | Dataset conversion, metrics, validation comparison, confusion/evaluation and training script            |
+| `compose.yaml`         | API, worker, web and Caddy services plus named volumes                                                  |
 
 ## Deployment boundaries
 
