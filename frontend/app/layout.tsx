@@ -1,54 +1,33 @@
-import type React from "react"
-import type { Metadata, Viewport } from "next"
-import { headers } from "next/headers"
-import "./globals.css"
+import type React from "react";
+import type { Metadata, Viewport } from "next";
+import "./globals.css";
 
+// The proxy issues a fresh CSP nonce for each response, including Next's scripts.
+export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "FloorPlan3D | AI-Powered Floor Plan to 3D Converter",
+  title: "FloorPlan3D | Your spatial studio",
   description:
-    "Transform your 2D floor plans into detailed 3D models through a reviewable segmentation workflow using advanced AI segmentation. Perfect for architects, designers, and real estate professionals.",
-  keywords: ["floor plan", "3D model", "architecture", "AI", "segmentation", "OBJ export"],
-    generator: 'v0.app'
-}
-
-export const viewport: Viewport = {
-  themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
-    { media: "(prefers-color-scheme: dark)", color: "#141414" },
+    "Turn a floor plan into a 3D model. Review labels, refine dimensions, and explore your space from a new perspective.",
+  keywords: [
+    "floor plan",
+    "3D model",
+    "architecture",
+    "segmentation",
+    "OBJ export",
   ],
+};
+export const viewport: Viewport = {
+  themeColor: "#f6f5f0",
   width: "device-width",
   initialScale: 1,
-}
-
-export default async function RootLayout({
+};
+export default function RootLayout({
   children,
-}: Readonly<{
-  children: React.ReactNode
-}>) {
-  const nonce = (await headers()).get("x-nonce") ?? undefined
-
+}: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" suppressHydrationWarning>
-      <body className="font-sans antialiased">
-        {/* Script to prevent flash of wrong theme */}
-        <script
-          nonce={nonce}
-          suppressHydrationWarning
-          dangerouslySetInnerHTML={{
-            __html: `
-              (function() {
-                const savedTheme = localStorage.getItem('theme');
-                const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-                if (savedTheme === 'dark' || (!savedTheme && prefersDark)) {
-                  document.documentElement.classList.add('dark');
-                }
-              })();
-            `,
-          }}
-        />
-        {children}
-      </body>
+    <html lang="en">
+      <body className="font-sans antialiased">{children}</body>
     </html>
-  )
+  );
 }
