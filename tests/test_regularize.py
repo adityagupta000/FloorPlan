@@ -13,7 +13,7 @@ from backend.obj_generator import (
     plan_shapes,
     polygons,
 )
-from backend.regularize import regularize_labels
+from backend.regularize import regularize_labels, smooth_complex_plan
 
 T = 12  # wall thickness of the synthetic plan, in pixels
 
@@ -206,3 +206,149 @@ def test_open_plan_without_enclosing_walls_falls_back_safely():
     labels = _noisy(clean)
     assert regularize_labels(labels) is None
     assert set(plan_shapes(labels)) == {1, 2, 3, 4}
+
+# Complex plans must improve without losing their non-Manhattan features.
+def _complex_plan(size=512):
+    clean = np.zeros((size, size), np.uint8)
+    hi = size - 80
+    clean[30:hi, 30:hi] = 4
+    clean[30:42, 30:hi] = clean[hi-12:hi, 30:hi] = 1
+    clean[30:hi, 30:42] = clean[30:hi, hi-12:hi] = 1
+    for x in range(150, hi-60, 125):
+        clean[30:hi, x:x+12] = 1
+        for y in range(95, hi-30, 125):
+            clean[y:y+30, x:x+12] = 2
+    for y in range(160, hi-60, 125):
+        clean[y:y+12, 30:hi] = 1
+    # A diagonal partition and opening in the first room.
+    yy, xx = np.mgrid[:size, :size]
+    diagonal = (abs(yy-xx) <= 6) & (xx >= 55) & (xx <= 135)
+    clean[diagonal] = 1
+    clean[diagonal & (xx >= 85) & (xx <= 105)] = 2
+    clean[30:42, 200:235] = 3
+    # Exterior floor (terrace) is intentionally not an enclosed room.
+    clean[hi: size-10, 45:hi-10] = 4
+    # Deterministic pixel wobble along shared edges; the classes remain a partition.
+    shift = np.rint(1.5 * np.sin(np.arange(size) / 5)).astype(int)
+    return clean[np.clip(yy + shift[xx], 0, size-1), np.clip(xx + shift[yy], 0, size-1)]
+
+
+@pytest.mark.parametrize("size", [512, 1024])
+def test_complex_plans_smooth_without_losing_openings_or_topology(size):
+    import shapely
+    labels = _complex_plan(size)
+    raw = footprints(labels)
+    result = smooth_complex_plan(labels, raw)
+    assert result is not None
+    assert _vertices(result.shapes[1]) < 0.6 * _vertices(raw[1])
+    for cls in (1, 2, 3, 4):
+        before, after = raw[cls], result.shapes[cls]
+        assert after.is_valid
+        assert len(polygons(before)) == len(polygons(after))
+        assert sum(len(p.interiors) for p in polygons(before)) == sum(len(p.interiors) for p in polygons(after))
+        assert shapely.hausdorff_distance(before, after, densify=0.25) <= result.report["tolerance_px"] + 1e-6
+    for cls in (2, 3):
+        assert raw[cls].equals(result.shapes[cls])
+    for left in range(1, 5):
+        for right in range(left+1, 5):
+            assert result.shapes[left].intersection(result.shapes[right]).area < 1e-6
+    # Exterior floor survives instead of being discarded for not enclosing a room.
+    assert result.shapes[4].intersection(shapely.box(50, size-70, 100, size-20)).area > 2000
+
+
+def test_complex_path_is_used_and_diagonal_opening_remains_hosted():
+    labels = _complex_plan()
+    assert regularize_labels(labels) is None
+    raw = footprints(labels)
+    shapes = plan_shapes(labels)
+    assert _vertices(shapes[1]) < 0.8 * _vertices(raw[1])
+    assert shapes[2].equals(raw[2])
+    before = hosted_openings(labels, 1)
+    assert any(abs(o["axis"][0]) > 0.3 and abs(o["axis"][1]) > 0.3 for o in before)
+    assert [o["opening_id"] for o in before] == [o["opening_id"] for o in hosted_openings(labels, 1)]
+    scene, warnings = build_scene(labels, 0.01)
+    assert "unattached_opening" not in warnings
+    assert export_scene(scene, "glb")
+
+
+def test_complex_smoothing_keeps_courtyards_and_disconnected_floor():
+    labels = _complex_plan()
+    labels[200:230, 200:230] = 0
+    labels[470:490, 470:490] = 4
+    raw = footprints(labels)
+    result = smooth_complex_plan(labels, raw)
+    assert result is not None
+    assert len(polygons(result.shapes[4])) == len(polygons(raw[4]))
+    assert sum(len(p.interiors) for p in polygons(result.shapes[4])) == sum(len(p.interiors) for p in polygons(raw[4]))
+
+
+def test_complex_smoothing_declines_subpixel_walls():
+    labels = np.zeros((128, 128), np.uint8)
+    labels[20:22, 20:100] = 1
+    assert smooth_complex_plan(labels, footprints(labels)) is None
+
+
+@pytest.mark.parametrize("size", [256, 512, 1024])
+def test_long_shallow_wall_steps_are_straightened(size):
+    labels = np.zeros((size, size), np.uint8)
+    labels[20:size-20, 20:size-20] = 4
+    labels[20:32, 20:size-20] = 1
+    labels[size-32:size-20, 20:size-20] = 1
+    labels[20:size-20, 20:32] = 1
+    labels[20:size-20, size-32:size-20] = 1
+    # Long two-pixel ledges, rather than only high-frequency stair stepping.
+    for x in range(45, size-45, 50):
+        labels[32:34, x:min(x+25, size-40)] = 1
+    raw = footprints(labels)
+    result = smooth_complex_plan(labels, raw)
+    assert result is not None
+    assert result.report["mode"] in ("shared_edge_line_fitting", "shared_edge_axis_fitting")
+    assert _vertices(result.shapes[1]) <= 12
+    assert len(polygons(result.shapes[1])[0].interiors) == 1
+    from backend.obj_generator import build_scene_from_shapes
+    scene, _ = build_scene_from_shapes(result.shapes, 0.01)
+    assert export_scene(scene, "glb") and export_scene(scene, "obj")
+
+
+def test_axis_fitting_straightens_drift_without_detaching_junctions_or_diagonals():
+    from shapely.geometry import LineString
+    from backend.regularize import _square_near_axial_edges
+    lines = [LineString([(0, 0), (2, 100), (0, 200)]),
+             LineString([(2, 100), (100, 102)]),
+             LineString([(100, 102), (160, 162)])]
+    fitted = _square_near_axial_edges(lines, 3, 10)
+    vertical, branch, diagonal = [list(line.coords) for line in fitted]
+    assert len({p[0] for p in vertical}) == 1
+    assert branch[0] == vertical[1]
+    assert branch[0][1] == branch[1][1]
+    assert diagonal[0] == branch[1]
+    assert diagonal[-1] == (160, 162)
+    assert abs(diagonal[-1][0] - diagonal[0][0]) > 50
+    assert abs(diagonal[-1][1] - diagonal[0][1]) > 50
+
+
+def test_complex_smoothing_exports_obj_with_exterior_floor():
+    labels = _noisy(_box_plan())
+    labels[472:505, 60:440] = 4
+    result = smooth_complex_plan(labels, footprints(labels))
+    assert result is not None
+    from backend.obj_generator import build_scene_from_shapes
+    scene, warnings = build_scene_from_shapes(result.shapes, 0.01)
+    assert export_scene(scene, "obj") and export_scene(scene, "glb")
+
+
+def test_overlapping_fitted_openings_are_reviewable_and_do_not_fail_geometry(monkeypatch):
+    from shapely import box, unary_union
+    import backend.obj_generator as generator
+    first = box(20, 20, 32, 30)
+    second = box(34, 20, 46, 30)
+    walls = unary_union([box(10, 20, 20, 30), box(32, 20, 34, 30), box(46, 20, 56, 30)])
+    shapes = {1: walls, 2: unary_union([first, second]), 3: box(0, 0, 0, 0), 4: box(10, 32, 56, 50)}
+    common_face = box(20, 20, 46, 30)
+    monkeypatch.setattr(generator, "host_ends", lambda opening, wall: True)
+    monkeypatch.setattr(generator, "_opening_wall_face_geometry", lambda opening, wall: (common_face, np.array([1., 0.]), 12.))
+    hosted = generator.hosted_openings_from_shapes(shapes, 1)
+    detached = generator.detached_openings_from_shapes(shapes, 1)
+    assert len(hosted) == 1
+    assert len(detached) == 1
+    assert hosted[0]["opening_id"] != detached[0]["opening_id"]
