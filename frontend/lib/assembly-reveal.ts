@@ -1,11 +1,15 @@
 import * as THREE from "three";
 import { semanticPalette } from "./jobs";
 
-export const ASSEMBLY_PARTICLE_FADE_IN_SECONDS = 0.16;
-export const ASSEMBLY_SURFACE_FADE_SECONDS = 0.55;
+export const ASSEMBLY_CHAPTERS = { walls: 3.6, doors: 10.7, windows: 11.4 } as const;
 
-const ROLL_PHASE_END = 0.32;
-const ROLL_RATE_RADIANS_PER_SECOND = 5.6 * Math.PI * 0.5;
+export const ASSEMBLY_PARTICLE_FADE_IN_SECONDS = 0.35;
+export const ASSEMBLY_SURFACE_FADE_SECONDS = 0.85;
+
+// Limit long frame gaps so resuming a busy tab never teleports the assembly.
+export function advanceAssemblyTime(elapsed: number, delta: number, speed: number, paused: boolean) {
+  return paused ? elapsed : elapsed + Math.max(0, Math.min(delta, 0.1)) * speed;
+}
 
 export type AssemblyTargets = {
   targets: Float32Array;
@@ -90,12 +94,14 @@ export function assemblyFragmentColor(
 }
 
 export function createAssemblyParticleMaterial() {
-  return new THREE.MeshBasicMaterial({
+  return new THREE.MeshStandardMaterial({
+    roughness: 0.78,
+    metalness: 0,
     color: 0xffffff,
     vertexColors: false,
     transparent: true,
     opacity: 1,
-    toneMapped: false,
+    toneMapped: true,
   });
 }
 
@@ -137,23 +143,13 @@ export function assemblyProgress(
 }
 
 function smoothstep(value: number) {
-  return value * value * (3 - 2 * value);
+  return value * value * value * (value * (value * 6 - 15) + 10);
 }
 
-function supportHalfHeight(
-  cubeSize: number,
-  instanceScale: number,
-  quaternion: THREE.Quaternion,
-) {
-  const { x, y, z, w } = quaternion;
-  return (
-    (cubeSize * instanceScale * 0.5) *
-    (Math.abs(2 * (x * y + z * w)) +
-      Math.abs(1 - 2 * (x * x + z * z)) +
-      Math.abs(2 * (y * z - x * w)))
-  );
-}
-
+/** One continuous, eased flight: gather, lift, then settle exactly on the surface.
+ * The quintic time curve has zero velocity and acceleration at both endpoints.
+ * Unlike the old roll/climb split, there is no corner or floor-height snap.
+ */
 export function updateAssemblyParticlePose(
   targets: AssemblyTargets,
   index: number,
@@ -162,84 +158,45 @@ export function updateAssemblyParticlePose(
   scratch: AssemblyPoseScratch,
 ) {
   const offset = index * 3;
-  const progress = assemblyProgress(
-    elapsed,
-    targets.delays[index],
-    targets.durations[index],
-  );
-  const instanceScale = targets.sizes[index];
-  const targetY = targets.targets[offset + 1];
-  const groundY = targets.groundY;
-  const { axis, position, quaternion } = scratch;
-  axis.set(
-    targets.rollAxes[offset],
-    targets.rollAxes[offset + 1],
-    targets.rollAxes[offset + 2],
-  );
-  scratch.rollEndQuaternion.setFromAxisAngle(axis, targets.rollAngles[index]);
-
-  if (progress < ROLL_PHASE_END) {
-    const roll = smoothstep(progress / ROLL_PHASE_END);
-    const inverse = 1 - roll;
-    const currentAngle = targets.rollAngles[index] * roll;
-    quaternion.setFromAxisAngle(axis, currentAngle);
-
-    position.x =
-      inverse * inverse * targets.starts[offset] +
-      2 * inverse * roll * targets.controls[offset] +
-      roll * roll * targets.targets[offset];
-    position.z =
-      inverse * inverse * targets.starts[offset + 2] +
-      2 * inverse * roll * targets.controls[offset + 2] +
-      roll * roll * targets.targets[offset + 2];
-
-    const support = supportHalfHeight(
-      targets.cubeSize,
-      instanceScale,
-      quaternion,
-    );
-    const endSupport = supportHalfHeight(
-      targets.cubeSize,
-      instanceScale,
-      scratch.rollEndQuaternion,
-    );
-    const endY = groundY + endSupport;
-    const pathY =
-      inverse * inverse * targets.starts[offset + 1] +
-      2 * inverse * roll * targets.controls[offset + 1] +
-      roll * roll * endY;
-    position.y =
-      Math.max(groundY + support, pathY) +
-      Math.sin(Math.PI * roll) * targets.cubeSize * 0.18;
-  } else {
-    const climb = THREE.MathUtils.clamp(
-      (progress - ROLL_PHASE_END) / (1 - ROLL_PHASE_END),
-      0,
-      1,
-    );
-    quaternion
-      .copy(scratch.rollEndQuaternion)
-      .slerp(scratch.identityQuaternion, climb);
-
-    const support = supportHalfHeight(
-      targets.cubeSize,
-      instanceScale,
-      quaternion,
-    );
-    const identitySupport = targets.cubeSize * instanceScale * 0.5;
-    const totalRise = Math.max(0, targetY - groundY - identitySupport);
-    const climbed = totalRise * smoothstep(climb);
-
-    position.x = targets.targets[offset];
-    position.y = groundY + support + climbed;
-    position.z = targets.targets[offset + 2];
+  const progress = assemblyProgress(elapsed, targets.delays[index], targets.durations[index]);
+  const inverse = 1 - progress;
+  const { position, quaternion, axis } = scratch;
+  for (let component = 0; component < 3; component++) {
+    position.setComponent(component,
+      inverse * inverse * targets.starts[offset + component] +
+      2 * inverse * progress * targets.controls[offset + component] +
+      progress * progress * targets.targets[offset + component]);
   }
-
-  scratch.scale.setScalar(instanceScale * visibilityProgress);
+  axis.fromArray(targets.rollAxes, offset);
+  // A restrained half-turn unwinds early, leaving a calm, aligned final approach.
+  const alignment = assemblyProgress(progress, 0, 0.8);
+  quaternion.setFromAxisAngle(axis, targets.rollAngles[index] * (1 - alignment));
+  scratch.scale.setScalar(targets.sizes[index] * visibilityProgress);
 }
 
 export function assemblySurfaceProgress(elapsed: number, settleTime: number) {
   return assemblyProgress(elapsed, settleTime, ASSEMBLY_SURFACE_FADE_SECONDS);
+}
+
+export type AssemblySurface = { plane: THREE.Plane; min: number; max: number };
+
+/** Evaluate from absolute time so rewinding also restores clipping and opacity. */
+export function updateAssemblySurface(
+  mesh: THREE.Mesh, surface: AssemblySurface, elapsed: number,
+  firstArrival: number, settleTime: number, cubeSize: number,
+) {
+  const growth = assemblyProgress(elapsed, firstArrival,
+    Math.max(0.1, settleTime - firstArrival) + ASSEMBLY_SURFACE_FADE_SECONDS);
+  surface.plane.constant = THREE.MathUtils.lerp(surface.min - cubeSize, surface.max + cubeSize, growth);
+  const opacity = assemblyProgress(elapsed, firstArrival, 0.6);
+  mesh.visible = growth > 0;
+  for (const material of [mesh.material].flat()) {
+    if (material.clippingPlanes?.[0] !== surface.plane) material.clippingPlanes = [surface.plane];
+    material.transparent = opacity < 1;
+    material.depthWrite = opacity >= 1;
+    material.opacity = opacity;
+  }
+  return assemblySurfaceProgress(elapsed, settleTime);
 }
 
 export function assemblyParticleVisibility(
@@ -398,7 +355,7 @@ export function buildAssemblyTargets(
   const center = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
   const radius = Math.max(size.length(), 0.001);
-  const cubeSize = THREE.MathUtils.clamp(radius * 0.015, 0.025, 0.11);
+  const cubeSize = THREE.MathUtils.clamp(radius * 0.018, 0.025, 0.16);
   const courseCount = THREE.MathUtils.clamp(
     Math.round(size.y / Math.max(cubeSize, 0.001)),
     11,
@@ -523,21 +480,21 @@ export function buildAssemblyTargets(
           courseCount - 1,
           Math.floor(heightNormalized * courseCount),
         );
+      // Distinct chapters, with a diagonal sweep and bottom-up wall courses.
       if (role === ASSEMBLY_ROLE.floor) {
-        delays[offset] = random() * 0.18;
-        durations[offset] = 1.6 + random() * 0.2;
+        delays[offset] = 0.15 + (footprintX + footprintZ) * 0.3;
+        durations[offset] = 1.65 + random() * 0.15;
       } else if (role === ASSEMBLY_ROLE.door || role === ASSEMBLY_ROLE.window) {
-        delays[offset] =
-          1.85 + heightNormalized * 0.15 + (section % 5) * 0.035 + random() * 0.08;
-        durations[offset] = 3.2 + random() * 0.2;
+        delays[offset] = (role === ASSEMBLY_ROLE.door ? ASSEMBLY_CHAPTERS.doors : ASSEMBLY_CHAPTERS.windows) + (section % 5) * 0.08;
+        durations[offset] = 2.1 + random() * 0.15;
       } else {
-        delays[offset] =
-          0.35 +
-          (course / Math.max(courseCount - 1, 1)) * 0.65 +
-          (section % 5) * 0.015 +
-          random() * 0.05;
-        durations[offset] = 4.9 + random() * 0.2;
+        delays[offset] = ASSEMBLY_CHAPTERS.walls + (course / Math.max(courseCount - 1, 1)) * 2.1 +
+          (footprintX + footprintZ) * 0.22;
+        durations[offset] = 3.3 + random() * 0.15;
       }
+      // Lift in one arc instead of sliding along the ground then turning sharply.
+      controls[ti + 1] = Math.max(starts[ti + 1], ty) +
+        Math.max(size.y * 0.14, cubeSize * 2);
       meshSettleTimes[meshIndex] = Math.max(
         meshSettleTimes[meshIndex],
         delays[offset] + durations[offset],
@@ -552,11 +509,7 @@ export function buildAssemblyTargets(
       } else {
         rollAxes[ti + 2] = 1;
       }
-      rollAngles[offset] = Math.min(
-        horizontalDistance / Math.max(cubeSize, 0.018),
-        (ROLL_RATE_RADIANS_PER_SECOND * durations[offset]) /
-          ((1.5 * 1.5) / ROLL_PHASE_END),
-      );
+      rollAngles[offset] = (0.35 + random() * 0.65) * Math.PI;
       offset++;
     }
   }
