@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
+import { decodeMask } from "@/lib/decode-mask";
 import {
   api,
   endpoint,
@@ -163,6 +164,7 @@ export function Review({
     const abort = new AbortController();
     let url = "";
     setReady(false);
+    setError("");
     (async () => {
       const get = async (k: string) =>
         (
@@ -184,19 +186,8 @@ export function Review({
       ]);
       if (openingResponse.mask_revision !== job.mask_revision)
         throw new Error("Opening list belongs to a different mask revision");
-      const bmp = await createImageBitmap(raw, {
-        colorSpaceConversion: "none",
-      });
-      if (abort.signal.aborted) {
-        bmp.close();
-        return;
-      }
-      const ctx = canvas.current!.getContext("2d")!;
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
-      const pixels = ctx.getImageData(0, 0, w, h).data;
-      const data = Uint8Array.from({ length: w * h }, (_, i) => pixels[i * 4]);
-      if (data.some((x) => x > 4)) throw new Error("Invalid label image");
+      const data = await decodeMask(raw, w, h);
+      if (abort.signal.aborted) return;
       labels.current = data;
       undo.current = null;
       if (outlineView === "labels") paint(data);
