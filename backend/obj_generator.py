@@ -11,11 +11,14 @@ from shapely import (
     box,
     coverage_is_valid,
     coverage_simplify,
+    constrained_delaunay_triangles,
     hausdorff_distance,
     remove_repeated_points,
+    set_precision,
     unary_union,
 )
 from shapely.geometry import LineString, Polygon
+from shapely.affinity import translate
 from shapely.ops import polygonize, transform as transform_geometry
 from .images import Problem, read_mask, validate_labels
 from .regularize import PlanShapes, regularize_labels, smooth_complex_plan
@@ -754,7 +757,12 @@ def _opening_wall_face_geometry(opening, walls):
                     low = min(start for start, _ in intervals)
                     high = max(end for _, end in intervals)
                     if min_face_width <= high - low <= max_face_width:
-                        candidates.append((high - low, low, high))
+                        # Inside the gap this section may contain only a thin
+                        # residual wall skin. Include the detected aperture
+                        # itself when measuring the full wall depth.
+                        low, high = min(low, v0), max(high, v1)
+                        if high - low <= max_face_width:
+                            candidates.append((high - low, low, high))
         if not candidates:
             raise Problem("opening_host_faces_unresolved", 422)
         _, low, high = min(
@@ -777,6 +785,26 @@ def _opening_wall_face_geometry(opening, walls):
     if not fitted.is_valid or fitted.is_empty:
         raise Problem("opening_host_faces_unresolved", 422)
     return fitted, axis, u1 - u0
+
+
+def _window_cut_footprint(opening, walls):
+    """Include wall skins left behind the fitted reveal anywhere along its span."""
+    faces = opening["wall_faces"]
+    axis = opening["axis"]
+    depth = opening["depth_px"]
+    dx, dy = -axis[1] * depth, axis[0] * depth
+    sides = [translate(faces, xoff=s * dx, yoff=s * dy) for s in (-1, 1)]
+    search = unary_union(sides).convex_hull
+    remnants = []
+    for part in polygons(walls.intersection(search).difference(faces)):
+        if part.distance(faces) > min(1.0, depth * 0.2):
+            continue
+        # A partition crossing the search band continues beyond the host.
+        normal = np.asarray([-axis[1], axis[0]])
+        if np.ptp(np.asarray(part.exterior.coords) @ normal) >= depth - 1e-7:
+            continue
+        remnants.append(part)
+    return unary_union([faces, *remnants])
 
 
 def _window_frame_members(wall_faces, axis, scale, sill, head):
@@ -816,8 +844,8 @@ def _window_frame_members(wall_faces, axis, scale, sill, head):
     members = (
         (strip(u0, u0 + member_px), sill + member_m, head - member_m),
         (strip(u1 - member_px, u1), sill + member_m, head - member_m),
-        (strip(u0 + member_px, u1 - member_px), sill, sill + member_m),
-        (strip(u0 + member_px, u1 - member_px), head - member_m, head),
+        (local_faces, sill, sill + member_m),
+        (local_faces, head - member_m, head),
     )
     return [
         (transform_geometry(from_local, shape), bottom, top)
@@ -838,6 +866,26 @@ def _trusted_opening_faces(opening):
     return opening, sides[np.argmax(lengths)] / lengths.max(), float(lengths.max())
 
 
+class _SheetShapes(dict):
+    """A sheet can contain both CAD-fitted and raster-fitted openings."""
+
+
+def _split_sheet(labels):
+    # Only split across completely empty gutters. Each side must contain
+    # enough floor and wall to represent a plan, rather than a stray mark.
+    best = None
+    for axis in (0, 1):
+        occupied = np.flatnonzero(np.any(labels, axis=1-axis))
+        for i in np.flatnonzero(np.diff(occupied) >= 9):
+            gap = int(occupied[i+1] - occupied[i])
+            cut = int(occupied[i] + gap // 2)
+            if min(cut, labels.shape[axis] - cut) >= 48 and (best is None or gap > best[0]):
+                a, b = np.split(labels, [cut], axis=axis)
+                if all(np.any(side == 1) and np.count_nonzero(side == 4) >= 256 for side in (a,b)):
+                    best = (gap, axis, cut)
+    return best
+
+
 def plan_shapes(labels, regularize=True):
     """One shared source of plan geometry for review, validation and extrusion.
 
@@ -848,6 +896,25 @@ def plan_shapes(labels, regularize=True):
     reason is logged) or fails for any reason, the original geometry is used.
     """
     if regularize:
+        split = _split_sheet(labels)
+        if split:
+            _, axis, cut = split
+            first, second = np.split(labels, [cut], axis=axis)
+            parts = [(plan_shapes(first), 0, 0),
+                     (plan_shapes(second), cut if axis == 1 else 0, cut if axis == 0 else 0)]
+            combined = _SheetShapes()
+            combined.trusted_ids = set()
+            for cls in range(1, 5):
+                pieces = []
+                for shapes, dx, dy in parts:
+                    for poly in polygons(shapes[cls]):
+                        moved = translate(poly, dx, dy)
+                        pieces.append(moved)
+                        if cls in (2, 3) and (getattr(shapes, "trusted_openings", False)
+                                or poly.normalize().wkb in getattr(shapes, "trusted_ids", ())):
+                            combined.trusted_ids.add(moved.normalize().wkb)
+                combined[cls] = unary_union(pieces)
+            return combined
         report = {}
         try:
             result = regularize_labels(labels)
@@ -890,7 +957,8 @@ def _hosted_openings(shapes, mask_revision):
             try:
                 faces, axis, width_px = (
                     _trusted_opening_faces(opening)
-                    if getattr(shapes, "trusted_openings", False)
+                    if (getattr(shapes, "trusted_openings", False)
+                        or opening.normalize().wkb in getattr(shapes, "trusted_ids", ()))
                     else _opening_wall_face_geometry(opening, shapes[1])
                 )
             except Problem as problem:
@@ -1187,7 +1255,7 @@ def build_scene_from_shapes(
         dimensions or {}, opening_overrides or {}, openings
     )
 
-    def add(shape, base, top, role):
+    def add(shape, base, top, role, subdivision=0):
         nonlocal faces
         if top < base:
             raise Problem("invalid_vertical_dimension", 422)
@@ -1203,10 +1271,37 @@ def build_scene_from_shapes(
             part = remove_repeated_points(part, tolerance=1e-4)
             if not part.is_valid:
                 raise Problem("invalid_geometry", 422)
-            mesh = trimesh.creation.extrude_polygon(
-                part, height=top - base, engine="earcut"
-            )
-            mesh.apply_scale([scale, scale, 1])
+            # Clipping a fitted opening can leave subpixel edges that collapse
+            # during triangulation or OBJ vertex merging. Retry locally before
+            # abandoning the entire reviewed plan.
+            for grid in (0, 0.001, 0.01, 0.05):
+                candidate = set_precision(part, grid) if grid else part
+                if (not isinstance(candidate, Polygon) or candidate.is_empty
+                        or len(candidate.interiors) != len(part.interiors)):
+                    continue
+                mesh = trimesh.creation.extrude_polygon(
+                    candidate, height=top - base, engine="earcut"
+                )
+                mesh.apply_scale([scale, scale, 1])
+                if mesh.is_watertight and mesh.nondegenerate_faces().all():
+                    break
+            else:
+                if subdivision >= 2:
+                    raise Problem("invalid_or_oversized_mesh", 422)
+                if subdivision == 1:
+                    for triangle in polygons(constrained_delaunay_triangles(part)):
+                        add(triangle, base, top, role, 2)
+                    continue
+                x0, y0, x1, y1 = part.bounds
+                if x1 - x0 >= y1 - y0:
+                    mid = (x0 + x1) / 2
+                    halves = (box(x0,y0,mid,y1), box(mid,y0,x1,y1))
+                else:
+                    mid = (y0 + y1) / 2
+                    halves = (box(x0,y0,x1,mid), box(x0,mid,x1,y1))
+                for half in halves:
+                    add(part.intersection(half), base, top, role, subdivision + 1)
+                continue
             mesh.apply_translation([0, 0, base])
             mesh.apply_transform(
                 np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]])
@@ -1230,12 +1325,17 @@ def build_scene_from_shapes(
     if len(openings) < opening_count:
         warnings.add("unattached_opening")
     fitted_openings = [opening["wall_faces"] for opening in openings]
+    cut_footprints = [
+        _window_cut_footprint(opening, shapes[1])
+        if opening["kind"] == "window" else opening["wall_faces"]
+        for opening in openings
+    ]
     wall_shape = (
         shapes[1].difference(
             unary_union(
                 [
                     opening.buffer(OPENING_CUT_OVERLAP_M / scale, join_style="mitre")
-                    for opening in fitted_openings
+                    for opening in cut_footprints
                 ]
             )
         )
@@ -1259,7 +1359,7 @@ def build_scene_from_shapes(
     add(wall_shape, 0, dimensions["wall_height"], "wall")
     if shapes[4].is_empty:
         warnings.add("floor_missing")
-    for opening in openings:
+    for opening, cut in zip(openings, cut_footprints):
         per_opening = dimensions["opening_overrides"].get(
             opening["opening_id"], {}
         )
@@ -1276,12 +1376,12 @@ def build_scene_from_shapes(
             head = per_opening.get(
                 "window_head_height", dimensions["window_head_height"]
             )
-            add(wall_faces, 0, sill, "wall")
+            add(cut, 0, sill, "wall")
             for frame_shape, bottom, top in _window_frame_members(
                 wall_faces, opening["axis"], scale, sill, head
             ):
                 add(frame_shape, bottom, top, "window")
-            add(wall_faces, head, dimensions["wall_height"], "wall")
+            add(cut, head, dimensions["wall_height"], "wall")
     if not scene.geometry:
         raise Problem("insufficient_geometry", 422)
     return scene, sorted(warnings)
@@ -1295,7 +1395,7 @@ def export_scene(scene, fmt):
     if fmt == "glb":
         data = scene.export(file_type="glb")
     elif fmt == "obj":
-        data = scene.export(file_type="obj", include_color=True).encode()
+        data = scene.export(file_type="obj", include_color=True, digits=14).encode()
     else:
         raise ValueError("Unsupported mesh format")
     if len(data) > 64 * 1024 * 1024:
