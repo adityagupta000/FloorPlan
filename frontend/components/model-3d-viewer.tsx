@@ -71,33 +71,25 @@ function disposeObject(obj: THREE.Object3D) {
   });
 }
 
-function createIndicators(openings: HostedOpening[], job: Job, view: ViewMode) {
+function createIndicators(openings: HostedOpening[], job: Job) {
   const indicators = new THREE.Group();
   indicators.name = "semantic-indicators";
   const scale = job.scale_m_per_px;
   for (const opening of openings) {
-    if (opening.kind === "window" && view === "top") continue;
-    const overlayDepth =
-      opening.kind === "window"
-        ? Math.max(0.025, Math.min(opening.depth_px * scale, 0.06))
-        : opening.depth_px * scale;
+    // Windows already have physical frames in the exported model.
+    if (opening.kind === "window") continue;
+    const overlayDepth = opening.depth_px * scale;
     const indicator = new THREE.Mesh(
       new THREE.BoxGeometry(opening.width_px * scale, 0.008, overlayDepth),
       new THREE.MeshBasicMaterial({
-        color:
-          opening.kind === "door"
-            ? semanticPalette.door
-            : semanticPalette.window,
+        color: semanticPalette.door,
       }),
     );
-    indicator.name =
-      opening.kind === "door" ? "door-indicator" : "window-indicator";
+    indicator.name = "door-indicator";
     indicator.rotation.y = -Math.atan2(opening.axis[1], opening.axis[0]);
     indicator.position.set(
       opening.center[0] * scale,
-      opening.kind === "door"
-        ? 0.004
-        : job.vertical_dimensions.wall_height + 0.004,
+      0.004,
       opening.center[1] * scale,
     );
     indicators.add(indicator);
@@ -122,7 +114,7 @@ function applyPresentation(
   const oldIndicators = runtime.indicators;
   runtime.scene.remove(oldIndicators);
   disposeObject(oldIndicators);
-  runtime.indicators = createIndicators(openings, job, view);
+  runtime.indicators = createIndicators(openings, job);
   runtime.scene.add(runtime.indicators);
   runtime.indicators.visible = !runtime.reveal || runtime.reveal.completed;
 

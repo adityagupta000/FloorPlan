@@ -146,6 +146,19 @@ def _build_ok(labels):
     return warnings
 
 
+def test_mixed_sheet_preserves_straight_faces_of_independent_plan():
+    from shapely.geometry import box
+    simple = _noisy(_box_plan())
+    sheet = np.hstack((simple, _complex_plan()))
+    expected = plan_shapes(simple)[1]
+    actual = plan_shapes(sheet)[1].intersection(box(0, 0, 511, 511))
+    assert actual.equals(expected)
+    for polygon in polygons(actual):
+        for ring in (polygon.exterior, *polygon.interiors):
+            edges = np.diff(np.asarray(ring.coords), axis=0)
+            assert np.all((edges[:, 0] == 0) | (edges[:, 1] == 0))
+
+
 @pytest.mark.parametrize("gap", [0, 2, 5])
 def test_adjacent_openings_stay_attached_with_a_pier(gap):
     clean = _box_plan()
@@ -269,6 +282,7 @@ def test_complex_path_is_used_and_diagonal_opening_remains_hosted():
     scene, warnings = build_scene(labels, 0.01)
     assert "unattached_opening" not in warnings
     assert export_scene(scene, "glb")
+    assert export_scene(scene, "obj")
 
 
 def test_complex_smoothing_keeps_courtyards_and_disconnected_floor():

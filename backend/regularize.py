@@ -87,7 +87,11 @@ def _square_near_axial_edges(lines, tolerance, thickness):
             for a, b in zip(ring, ring[1:]):
                 along = abs(a[1-axis] - b[1-axis])
                 across = abs(a[axis] - b[axis])
-                if along >= 3 * thickness and across <= min(2*tolerance, along*0.06):
+                # Short wall ends and the returns next to openings also need
+                # square faces. Limit their correction to raster-scale drift.
+                long_run = along >= 3 * thickness and across <= min(2*tolerance, along*0.06)
+                wall_end = along >= 0.65 * thickness and across <= min(1.5, tolerance, along*0.15)
+                if long_run or wall_end:
                     parent[root(indices[a])] = root(indices[b])
         groups = {}
         for i in range(len(points)):
@@ -152,6 +156,11 @@ def smooth_complex_plan(labels, shapes):
                     if result is not None:
                         result.report["mode"] = mode
                         return result
+        except shapely.GEOSException:
+            continue
+    # Try all validated line fits before accepting an area-only simplification.
+    for tolerance in dict.fromkeys(tolerances):
+        try:
             result = _smooth_coverage_at_tolerance(
                 regions, classes, source, shapes, tolerance, estimate[0], domain
             )

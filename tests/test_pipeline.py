@@ -193,6 +193,29 @@ def interior_widths(shape, start, direction, normal, length):
 
 
 class Pipeline(unittest.TestCase):
+    def test_exported_windows_clear_residual_wall_on_either_face(self):
+        window = box(12, 0, 28, 4)
+        for low, high in [(-1, 0), (4, 5)]:
+            wall = unary_union([
+                box(0, 0, 40, 4).difference(window),
+                box(15, low, 25, high),
+                box(0, 7, 40, 8),
+            ])
+            scene, _ = build_scene_from_shapes(
+                {1: wall, 2: Polygon(), 3: window, 4: Polygon()}, 0.1
+            )
+            for fmt in ("glb", "obj"):
+                imported = trimesh.load(
+                    io.BytesIO(export_scene(scene, fmt)), file_type=fmt, force="scene"
+                )
+                segments = []
+                for mesh in imported.geometry.values():
+                    section = trimesh.intersections.mesh_plane(mesh, [0, 1, 0], [0, 0.8, 0])
+                    segments.extend(LineString(line[:, [0, 2]]) for line in section)
+                section = unary_union(segments)
+                self.assertFalse(section.intersects(LineString([(2, -0.2), (2, 0.6)])))
+                self.assertTrue(section.intersects(LineString([(2, 0.6), (2, 0.9)])))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
