@@ -1,49 +1,84 @@
-"use client"
+"use client";
 
-import { useEffect, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Moon, Sun } from "lucide-react"
+import { useEffect, useRef, useState } from "react";
+import { Moon, Sun } from "lucide-react";
+
+type ViewTransitionDocument = Document & {
+  startViewTransition?: (update: () => void) => {
+    ready: Promise<void>;
+    finished: Promise<void>;
+  };
+};
+
+let transitionInProgress = false;
 
 export function ThemeToggle() {
-  const [isDark, setIsDark] = useState(true)
+  const [dark, setDark] = useState(false);
+  const busy = useRef(false);
+  const button = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    // Check for saved preference or system preference
-    const savedTheme = localStorage.getItem("theme")
-    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches
+    const saved = localStorage.getItem("theme");
+    const preferred = saved === "dark" || (!saved && matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.classList.toggle("dark", preferred);
+    setDark(preferred);
+    const observer = new MutationObserver(() => setDark(document.documentElement.classList.contains("dark")));
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    return () => observer.disconnect();
+  }, []);
 
-    if (savedTheme === "light" || (!savedTheme && !prefersDark)) {
-      setIsDark(false)
-      document.documentElement.classList.remove("dark")
-    } else {
-      setIsDark(true)
-      document.documentElement.classList.add("dark")
+  const toggle = () => {
+    if (busy.current || transitionInProgress) return;
+    const next = !document.documentElement.classList.contains("dark");
+    const apply = () => {
+      document.documentElement.classList.toggle("dark", next);
+      localStorage.setItem("theme", next ? "dark" : "light");
+      setDark(next);
+    };
+    const transitionDocument = document as ViewTransitionDocument;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches || navigator.hardwareConcurrency <= 4 || !transitionDocument.startViewTransition) {
+      apply();
+      return;
     }
-  }, [])
-
-  const toggleTheme = () => {
-    const newIsDark = !isDark
-    setIsDark(newIsDark)
-
-    if (newIsDark) {
-      document.documentElement.classList.add("dark")
-      localStorage.setItem("theme", "dark")
-    } else {
-      document.documentElement.classList.remove("dark")
-      localStorage.setItem("theme", "light")
+    const rect = button.current?.getBoundingClientRect();
+    if (!rect) {
+      apply();
+      return;
     }
-  }
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const radius = Math.max(
+      Math.hypot(x, y), Math.hypot(innerWidth - x, y),
+      Math.hypot(x, innerHeight - y), Math.hypot(innerWidth - x, innerHeight - y),
+    );
+    busy.current = true;
+    transitionInProgress = true;
+    try {
+      const transition = transitionDocument.startViewTransition(apply);
+      void transition.ready.then(() => {
+        document.documentElement.animate(
+          { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] },
+          { duration: 450, easing: "ease-out", pseudoElement: "::view-transition-new(root)" },
+        );
+      }).catch(() => {}).finally(() => {
+        const clear = () => {
+          busy.current = false;
+          transitionInProgress = false;
+        };
+        void transition.finished.then(clear, clear);
+      });
+    } catch {
+      busy.current = false;
+      transitionInProgress = false;
+      apply();
+    }
+  };
 
   return (
-    <Button
-      variant="ghost"
-      size="icon"
-      onClick={toggleTheme}
-      className="relative h-9 w-9"
-      aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
-    >
-      <Sun className={`h-4 w-4 transition-all ${isDark ? "scale-0 rotate-90" : "scale-100 rotate-0"}`} />
-      <Moon className={`absolute h-4 w-4 transition-all ${isDark ? "scale-100 rotate-0" : "scale-0 -rotate-90"}`} />
-    </Button>
-  )
+    <button ref={button} type="button" className="theme-toggle" onClick={toggle}
+      aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}
+      title={dark ? "Light theme" : "Dark theme"}>
+      {dark ? <Sun size={19} aria-hidden="true" /> : <Moon size={19} aria-hidden="true" />}
+    </button>
+  );
 }
