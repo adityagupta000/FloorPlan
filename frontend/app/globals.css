@@ -1771,6 +1771,10 @@ summary:focus-visible {
   right: 1rem;
   z-index: 3;
 }
+.result-screen .result-downloads {
+  flex-wrap: nowrap;
+  align-items: center;
+}
 .result-screen .result-heading > div:first-child,
 .result-screen .result-details {
   display: none;
