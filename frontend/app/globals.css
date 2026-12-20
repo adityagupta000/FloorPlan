@@ -1772,8 +1772,13 @@ summary:focus-visible {
   z-index: 3;
 }
 .result-screen .result-downloads {
+  display: flex;
   flex-wrap: nowrap;
   align-items: center;
+}
+.result-screen .result-downloads button {
+  width: auto;
+  white-space: nowrap;
 }
 .result-screen .result-heading > div:first-child,
 .result-screen .result-details {

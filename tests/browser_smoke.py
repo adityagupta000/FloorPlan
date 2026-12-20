@@ -291,6 +291,8 @@ def main():
                     front_selector.select_option(window_id)
                 assert len(opening_requests) == 2, opening_requests
                 page.set_viewport_size({"width": 390, "height": 844})
+                page.get_by_role("button", name="Top-down").click()
+                page.get_by_role("button", name="Opening front").click()
                 preview_canvas = page.locator(
                     '[aria-label="3D model preview"][aria-busy="false"] canvas'
                 )
@@ -311,13 +313,10 @@ def main():
                     "data-reveal-playing", "false", timeout=2000
                 )
 
-                page.get_by_role("button", name="Fullscreen preview").click()
-                page.wait_for_function("() => document.fullscreenElement !== null")
-                page.get_by_role("button", name="Exit fullscreen").click()
-                page.wait_for_function("() => document.fullscreenElement === null")
                 page.wait_for_function(
                     "() => { const viewer = document.querySelector('[aria-label=\"3D model preview\"]'); "
-                    "return viewer && viewer.clientHeight < 600; }"
+                    "return viewer && viewer.clientHeight === window.innerHeight "
+                    "&& viewer.clientWidth === window.innerWidth; }"
                 )
 
                 page.get_by_role("button", name="Start over").click()
