@@ -71,3 +71,78 @@ pdf.py
 outputs/
 .venv/
 samples/
+# Python
+__pycache__/
+*.pyc
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+*.egg-info/
+*.tsbuildinfo
+
+# Model weights and private training data
+*.pth
+*.pt
+*.pkl
+*.h5
+*.weights
+*.ckpt
+best_model.pth
+models/
+training/ImagesReal/*
+!training/ImagesReal/.gitkeep
+training/masksReal/*
+!training/masksReal/.gitkeep
+training/evaluation_results/
+training/results/
+outputs/
+var/
+
+# Node.js / Frontend
+node_modules/
+.next/
+.pnpm-store/
+out/
+build/
+dist/
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+*.log
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Uploads
+uploads/
+backend/uploads/
+frontend/public/uploads/
+
+# PDFs
+*.pdf
+
+# Candidate-specific local artifacts
+torchinductor_*/
+Code_Export.txt
+Campus_Markdown_Export.txt
+pdf.py
+md.py
+
+# Keep frontend/package-lock.json tracked for reproducible npm ci installs.
+outputs/
+.venv/
+samples/
