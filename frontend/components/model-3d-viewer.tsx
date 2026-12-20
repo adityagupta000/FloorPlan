@@ -909,7 +909,7 @@ export function Model3DViewer({
   }, [identity, url]);
 
   return (
-    <>
+    <div className="model-viewer-stage">
       <div className="viewer-controls" aria-label="3D view controls">
         <button
           type="button"
@@ -970,40 +970,28 @@ export function Model3DViewer({
       {!loading && !error && (
         <div className="assembly-playback">
           <div className="assembly-caption">
-            <span className="assembly-label">ASSEMBLY STUDY</span>
             <strong>{!revealPlaying ? "Ready to explore" : assemblyStatus.elapsed < ASSEMBLY_CHAPTERS.walls ? "01 / Laying the floor" : assemblyStatus.elapsed < ASSEMBLY_CHAPTERS.doors ? "02 / Raising the walls" : "03 / Fitting doors & windows"}</strong>
             <span>{paused && revealPlaying ? "Paused · " : ""}{Math.round(assemblyStatus.progress * 100)}%</span>
           </div>
           <label className="assembly-timeline">
-            <span className="assembly-timeline-heading"><span>Assembly timeline</span><span>Drag to inspect any stage</span></span>
             <input type="range" min={0} max={1000} step={1}
               value={Math.round(assemblyStatus.progress * 1000)}
               disabled={!timelineReady}
               aria-label="Assembly timeline"
               aria-valuetext={`${Math.round(assemblyStatus.progress * 100)} percent assembled`}
               onChange={(event) => runtimeRef.current?.reveal?.seek(Number(event.target.value) / 1000)} />
-            <span className="assembly-timeline-labels" aria-hidden="true"><span>Start</span><span>Formation</span><span>Complete</span></span>
           </label>
           <div className="assembly-buttons">
+            {revealPlaying && <button type="button" className="secondary" onClick={() => runtimeRef.current?.skipReveal?.()}>Skip animation</button>}
             {revealPlaying ? <button type="button" className="secondary" onClick={() => { playback.current.paused = !paused; setPaused(!paused); }}>{paused ? "Resume assembly" : "Pause assembly"}</button>
               : <button type="button" className="secondary" onClick={() => runtimeRef.current?.replayReveal?.()}>Replay assembly</button>}
-            <label>Playback speed <select value={speed} onChange={(event) => setSpeed(Number(event.target.value))} aria-label="Assembly playback speed">
+            <label><span className="sr-only">Playback speed</span><select value={speed} onChange={(event) => setSpeed(Number(event.target.value))} aria-label="Assembly playback speed">
               <option value={0.5}>0.5× · Slow</option><option value={1}>1× · Normal</option><option value={1.25}>1.25× · Brisk</option><option value={1.5}>1.5× · Fast</option>
             </select></label>
-            <span className="assembly-hint">{revealPlaying ? "Drag to take camera control" : "Drag to orbit"} · Scroll to get closer</span>
           </div>
         </div>
       )}
       <div className="viewer-actions">
-        {revealPlaying && (
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => runtimeRef.current?.skipReveal?.()}
-          >
-            Skip animation
-          </button>
-        )}
         <button
           type="button"
           className="secondary"
@@ -1023,6 +1011,6 @@ export function Model3DViewer({
           Fullscreen preview
         </button>
       </div>
-    </>
+    </div>
   );
 }

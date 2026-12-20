@@ -12,6 +12,7 @@ import {
 } from "@/lib/jobs";
 import { Review, ReviewValues } from "./workflow/review";
 import { Model3DViewer } from "./model-3d-viewer";
+import { ThemeToggle } from "./theme-toggle";
 import { StudioUpload } from "./workflow/studio-upload";
 import { StepIndicator } from "./workflow/step-indicator";
 export type WorkflowStep = 1 | 2 | 3 | 4;
@@ -283,7 +284,7 @@ export function ProcessingWorkflow() {
           </p>
         </div>
         <StepIndicator currentStep={step} />
-        <div className={"work-panel" + (!job ? " upload-panel" : "")}>
+        <div className={"work-panel" + (!job ? " upload-panel" : job.state === "uploaded" ? " segment-panel" : "")}>
           {!job && (
             <StudioUpload
               file={file}
@@ -299,7 +300,6 @@ export function ProcessingWorkflow() {
                 <img
                   src={source}
                   alt="Uploaded floor plan"
-                  style={{ maxHeight: 300 }}
                 />
               )}
               <button disabled={busy} onClick={() => action("segment")}>
@@ -346,6 +346,7 @@ export function ProcessingWorkflow() {
                   </p>
                 </div>
                 <div className="result-downloads" aria-label="Download model">
+                  <ThemeToggle />
                   <button type="button" onClick={() => download("glb")}>
                     Download GLB
                   </button>

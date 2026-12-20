@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Box, ArrowUpRight } from "lucide-react";
+import { ThemeToggle } from "./theme-toggle";
 
 export function Header() {
   return (
@@ -16,9 +17,12 @@ export function Header() {
         <span className="header-caption">
           A little perspective changes everything.
         </span>
-        <a href="#workflow" className="header-workspace">
-          Your workspace <ArrowUpRight size={16} />
-        </a>
+        <div className="header-actions">
+          <ThemeToggle />
+          <a href="#workflow" className="header-workspace">
+            Your workspace <ArrowUpRight size={16} />
+          </a>
+        </div>
       </div>
     </header>
   );
