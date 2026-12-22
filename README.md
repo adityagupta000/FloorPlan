@@ -5,7 +5,7 @@
 FloorPlan3D is a single-host application that converts a 2D floor-plan image into a reviewable semantic segmentation and downloadable 3D geometry. A Next.js interface communicates with a Flask API. A separate CPU worker runs a ResNet50 U-Net model with attention, stores the segmentation for user review, and generates GLB and OBJ files from the reviewed mask.
 
 <p align="center">
-  <a href="docs/snaps/video.mp4"><img src="docs/snaps/workflow-preview.gif" alt="FloorPlan3D workflow animation. Open the full video." width="800" /></a>
+  <a href="docs/snaps/video.mp4"><img src="docs/snaps/workflow-preview-hq.webp" alt="FloorPlan3D workflow animation. Open the full video." width="960" /></a>
 </p>
 
 <p align="center"><a href="docs/snaps/video.mp4">Watch the workflow video</a></p>
