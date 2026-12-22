@@ -22,6 +22,7 @@ flowchart LR
 | Document                                                                     | What it covers                                                                               |
 | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | [Features and workflow](FEATURES.md)                                         | User-visible upload, segmentation review, measurement, 3D inspection and session behavior    |
+| [User workflow walkthrough](USER_WORKFLOW_WALKTHROUGH.md)                    | Ordered screenshots from the landing page through the generated 3D model                      |
 | [Technology stack](TECHNOLOGY_STACK.md)                                      | Declared dependencies, runtime technologies and storage/operations components                |
 | [Security](SECURITY.md)                                                      | Upload, authorization, private storage, checkpoint and ingress security boundaries           |
 | [Architecture](architecture.md)                                              | Runtime components, request flow, worker boundary and repository layout                      |
